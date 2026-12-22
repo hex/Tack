@@ -1,0 +1,209 @@
+#!/bin/bash
+# Builds the package and assembles Tack.app in the configuration's build products folder
+# (.build/debug or .build/release): the tack command in Contents/Helpers, Sparkle.framework in
+# Contents/Frameworks, and the app icon compiled from Icon/AppIcon.icon in Contents/Resources. Prints
+# the app's path.
+set -euo pipefail
+
+usage="usage: scripts/build-app [debug|release]"
+if [ "$#" -gt 1 ]; then
+    echo "$usage" >&2
+    exit 2
+fi
+configuration="${1-debug}"
+case "$configuration" in
+    debug | release) ;;
+    *)
+        echo "$usage" >&2
+        exit 2
+        ;;
+esac
+
+# The package is the one that holds the script itself, wherever a link to it sits. The path is
+# absolute, so CDPATH plays no part in the cd.
+# Parameter expansion takes off scripts/build-app; $(dirname ...) would also drop line feeds that
+# end the package folder's name.
+script="$(realpath "$0")"
+cd "${script%/*/*}/"
+products="$(swift build --configuration "$configuration" --show-bin-path)"
+app="$products/Tack.app"
+
+# Builds of one configuration in this package take turns, from swift build to the printed path, since
+# they write the same products: a second build waits here for the first. The two lock files stay at
+# the package root, outside the products folder a clean removes, and no build removes them. Every
+# build locks the first, then the anchor, so builds still take turns while one of them holds a lock
+# file whose name was removed. This shell alone holds the two lock descriptors, and the locks end
+# when it exits, however it exits. A build waits at most wait_seconds for each lock.
+lock="$PWD/.Tack.$configuration.lock"
+anchor="$PWD/.Tack.$configuration.anchor.lock"
+wait_seconds=60
+# Refuses a lock path that is a symbolic link, dangling or not, or an entry other than a regular file:
+# opening a FIFO can block before lockf runs, and a link can send the lock somewhere else.
+refuse_unsafe_lock() {
+    if [ -L "$1" ]; then
+        echo "scripts/build-app: will not lock $1: it is a symbolic link" >&2
+        exit 1
+    fi
+    if [ -e "$1" ] && [ ! -f "$1" ]; then
+        echo "scripts/build-app: will not lock $1: it is not a regular file" >&2
+        exit 1
+    fi
+}
+refuse_unsafe_lock "$lock"
+refuse_unsafe_lock "$anchor"
+exec 8>>"$lock" 9>>"$anchor"
+# The device and inode each name had once opened: the files this build goes on to lock.
+lock_identity="$(stat -f %d:%i "$lock" 8>&- 9>&-)"
+anchor_identity="$(stat -f %d:%i "$anchor" 8>&- 9>&-)"
+# Stops the build unless $1 still names the file whose device and inode are $2, which $3 describes.
+expect_identity() {
+    if [ "$(stat -f %d:%i "$1" 2>/dev/null 8>&- 9>&-)" != "$2" ]; then
+        echo "scripts/build-app: $1 is no longer $3" >&2
+        exit 1
+    fi
+}
+# Locks the file named $2, open on fd $1. lockf gets that descriptor as fd 7 and no other lock
+# descriptor, and exits 75 when another process holds the lock. Any other failure stops the build. A
+# build that waited stops if the name now names another file, since the build holding that file may
+# run beside it.
+take_lock() {
+    local status=0
+    lockf -s -t 0 7 7>&"$1" 8>&- 9>&- || status=$?
+    if [ "$status" = 75 ]; then
+        echo "scripts/build-app: waiting for the other $configuration build in $PWD to finish" >&2
+        status=0
+        lockf -s -t "$wait_seconds" 7 7>&"$1" 8>&- 9>&- || status=$?
+        if [ "$status" = 75 ]; then
+            echo "scripts/build-app: gave up after waiting $wait_seconds seconds for $2 (lockf status 75)" >&2
+            exit 75
+        fi
+    fi
+    if [ "$status" != 0 ]; then
+        echo "scripts/build-app: lockf could not lock $2 (status $status)" >&2
+        exit "$status"
+    fi
+    expect_identity "$2" "$3" "the file this build opened to lock"
+}
+take_lock 8 "$lock" "$lock_identity"
+take_lock 9 "$anchor" "$anchor_identity"
+check_ownership() {
+    expect_identity "$lock" "$lock_identity" "the file this build locked"
+    expect_identity "$anchor" "$anchor_identity" "the file this build locked"
+}
+remove_staging() {
+    local status=$?
+    set +e
+    if [ -e "$staging_folder" ] || [ -L "$staging_folder" ]; then
+        if [ "$(stat -f %d:%i "$staging_folder")" != "$staging_identity" ]; then
+            echo "scripts/build-app: left $staging_folder in place: it is no longer the folder this build made" >&2
+        elif [ "$published" = true ]; then
+            rmdir "$staging_folder"
+        else
+            rm -rf "$staging_folder"
+        fi
+    fi
+    exit "$status"
+}
+# The packaging runs in a subshell that closes both lock descriptors before it runs anything, so no
+# tool, command substitution or process a tool leaves running holds a lock. This shell holds them
+# until the subshell has printed the app's path, and exits with the subshell's status.
+(
+    exec 8>&- 9>&-
+    swift build --configuration "$configuration"
+
+    # The bundle is assembled in a folder mktemp makes for this build alone, so no entry already in the
+    # products folder is reused or removed. On exit the folder goes only while it is still the one this
+    # build made, and once the bundle is published only the emptied folder goes.
+    staging_folder="$(mktemp -d "$products/.Tack.app.XXXXXX")"
+    staging_identity="$(stat -f %d:%i "$staging_folder")"
+    staging="$staging_folder/Tack.app"
+    published=false
+    trap remove_staging EXIT
+    mkdir -p "$staging/Contents/MacOS" "$staging/Contents/Helpers" "$staging/Contents/Frameworks" \
+        "$staging/Contents/Resources"
+    # The checks read the copy in the bundle, which is the one the app ships with.
+    plist="$staging/Contents/Info.plist"
+    cp Sources/TackApp/Info.plist "$plist"
+    for key in CFBundleIconFile CFBundleIconName; do
+        # -n prints the string with no line feed after it, and the x keeps the command substitution from
+        # dropping line feeds that end the string itself.
+        if ! value="$(plutil -extract "$key" raw -expect string -n "$plist" && echo x)"; then
+            echo "could not read $key from $plist as a string" >&2
+            exit 1
+        fi
+        if [ "${value%x}" != AppIcon ]; then
+            echo "expected $key in $plist to be the string AppIcon" >&2
+            exit 1
+        fi
+    done
+    cp "$products/TackApp" "$staging/Contents/MacOS/Tack"
+    cp "$products/tack" "$staging/Contents/Helpers/tack"
+    # swift build leaves the framework TackApp links against beside it. ditto copies its links as links,
+    # which its signature needs.
+    framework="$products/Sparkle.framework"
+    if [ ! -d "$framework" ]; then
+        echo "$framework is missing or not a folder" >&2
+        exit 1
+    fi
+    ditto "$framework" "$staging/Contents/Frameworks/Sparkle.framework"
+    xcrun metal -Werror -c Sources/TackApp/Shaders.metal -o "$products/TackShaders.air"
+    xcrun metallib "$products/TackShaders.air" -o "$staging/Contents/Resources/default.metallib"
+    # Info.plist names AppIcon itself, so the partial Info.plist actool writes is left unmerged.
+    xcrun actool "$PWD/Icon/AppIcon.icon" --compile "$staging/Contents/Resources" --platform macosx \
+        --minimum-deployment-target 27.0 --app-icon AppIcon \
+        --output-partial-info-plist "$products/AppIcon.partial.plist" \
+        --notices --warnings --errors --output-format human-readable-text
+    # actool exits 0 even when it writes no icon, as when --app-icon names no icon in its input.
+    for icon_file in Assets.car AppIcon.icns; do
+        icon="$staging/Contents/Resources/$icon_file"
+        if [ -L "$icon" ]; then
+            problem="is a symbolic link"
+        elif [ ! -e "$icon" ]; then
+            problem="is missing"
+        elif [ ! -f "$icon" ]; then
+            problem="is not a regular file"
+        elif [ ! -s "$icon" ]; then
+            problem="is empty"
+        else
+            continue
+        fi
+        echo "$icon $problem" >&2
+        exit 1
+    done
+    # iconutil and assetutil refuse either file cut to half its length. Neither reads every byte of every
+    # image: either file with 40 bytes overwritten mid-file, or compiled from other artwork, passes both.
+    # iconutil writes into a folder this build makes for itself, so the check removes nothing else.
+    iconset="$(mktemp -d "$products/.AppIcon.XXXXXX")"
+    if ! iconutil --convert iconset --output "$iconset/AppIcon.iconset" "$staging/Contents/Resources/AppIcon.icns"; then
+        rm -rf "$iconset"
+        echo "iconutil could not decode $staging/Contents/Resources/AppIcon.icns" >&2
+        exit 1
+    fi
+    rm -rf "$iconset"
+    if ! assetutil --info "$staging/Contents/Resources/Assets.car" > /dev/null; then
+        echo "assetutil could not read $staging/Contents/Resources/Assets.car" >&2
+        exit 1
+    fi
+    # Nested code is signed before the bundle whose signature seals it. Sparkle.framework and the code
+    # in it keep the signatures they came with.
+    codesign --sign - --force "$staging/Contents/Helpers/tack"
+    codesign --sign - --force "$staging"
+    check_ownership
+    rm -rf "$app"
+    mv "$staging" "$app"
+    published=true
+    # From here to the printed path, the bundle and the command must stay the ones this build signed.
+    app_identity="$(stat -f %d:%i "$app")"
+    helper_identity="$(stat -f %d:%i "$app/Contents/Helpers/tack")"
+    check_published() {
+        check_ownership
+        expect_identity "$app" "$app_identity" "the bundle this build signed"
+        expect_identity "$app/Contents/Helpers/tack" "$helper_identity" "the command this build signed"
+    }
+    check_published
+    codesign --verify --strict "$app/Contents/Helpers/tack"
+    check_published
+    codesign --verify --strict "$app"
+    check_published
+    echo "$app"
+)

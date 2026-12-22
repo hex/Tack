@@ -1,0 +1,372 @@
+#!/bin/bash
+# Makes a release of Tack one step at a time. A step puts its result in $TACK_RELEASE_DIR/<version>/<step>
+# and prints the command for the step after it, which it never runs itself. release/version lists every
+# version with its build number, oldest first.
+set -euo pipefail
+# An inherited trace would print the signing identity.
+set +x
+umask 022
+export LC_ALL=C
+
+usage="usage: scripts/release <stage|key|sign|notarize-app|image|notarize-image|feed> <version>"
+if [ "$#" != 2 ]; then
+    echo "$usage" >&2
+    exit 2
+fi
+step=$1
+version=$2
+
+fail() {
+    printf 'scripts/release: %s\n' "$1" >&2
+    exit 1
+}
+
+# Passes on what one of Apple's tools printed, without the signing identity and the notary profile.
+diagnostics() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ -n "${TACK_DEVELOPER_IDENTITY-}" ]; then line=${line//"$TACK_DEVELOPER_IDENTITY"/REDACTED}; fi
+        if [ -n "${TACK_NOTARY_PROFILE-}" ]; then line=${line//"$TACK_NOTARY_PROFILE"/REDACTED}; fi
+        printf '%s\n' "$line" >&2
+    done
+}
+
+script=$(realpath "$0")
+cd "${script%/*/*}/"
+package=$PWD
+
+root=${TACK_RELEASE_DIR-}
+[[ $root = /* ]] || fail "TACK_RELEASE_DIR must be an absolute path, got ${root:-nothing}"
+
+# What a step needs from the environment is checked before anything is made.
+case "$step" in
+    stage) ;;
+    key | feed)
+        if [ "$step" = feed ]; then tool=sign_update; else tool=generate_keys; fi
+        bin=${TACK_SPARKLE_BIN-}
+        [[ $bin = /* && -f $bin/$tool && -x $bin/$tool ]] ||
+            fail "$step needs TACK_SPARKLE_BIN, the absolute path of the folder with Sparkle's $tool"
+        ;;
+    sign | image)
+        [[ -n ${TACK_DEVELOPER_IDENTITY-} && $TACK_DEVELOPER_IDENTITY != - ]] ||
+            fail "$step needs a Developer ID Application identity in TACK_DEVELOPER_IDENTITY"
+        ;;
+    notarize-app | notarize-image)
+        [ -n "${TACK_NOTARY_PROFILE-}" ] || fail "$step needs a notarytool keychain profile in TACK_NOTARY_PROFILE"
+        ;;
+    *)
+        echo "$usage" >&2
+        exit 2
+        ;;
+esac
+
+# Finds the version's build number. Build numbers rise from line to line and above 2, the one in
+# Sources/TackApp/Info.plist, because Sparkle compares them to decide which copy is newer.
+versions=$package/release/version
+build=
+previous=2
+seen=" "
+row='^([0-9]+\.[0-9]+\.[0-9]+) ([1-9][0-9]{9})$'
+while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ $row ]] || fail "expected '<version> <YYYYMMDDNN>' in $versions, got '$line'"
+    name=${BASH_REMATCH[1]}
+    number=${BASH_REMATCH[2]}
+    ((number > previous)) || fail "build $number of $name in $versions must be above $previous"
+    previous=$number
+    [[ $seen != *" $name "* ]] || fail "$versions lists $name twice"
+    seen="$seen$name "
+    if [ "$name" = "$version" ]; then build=$number; fi
+done < "$versions"
+[ -n "$build" ] || fail "$versions has no version $version"
+
+# 2026.12.1 is a private rehearsal with addresses of its own; every other version has the public ones.
+https='^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[^[:space:]<>"#]*)?$'
+feed_url=https://hex.github.io/Tack/appcast.xml
+dmg=Tack-$version.dmg
+dmg_url=https://github.com/hex/Tack/releases/download/v$version/$dmg
+if [ "$version" = 2026.12.1 ]; then
+    feed_url=${TACK_FEED_URL-}
+    dmg_url=${TACK_ENCLOSURE_URL-}
+    [[ $step != stage || $feed_url =~ $https ]] ||
+        fail "stage needs an https address in TACK_FEED_URL, got ${feed_url:-nothing}"
+    [[ $step != feed || $dmg_url =~ $https ]] ||
+        fail "feed needs an https address in TACK_ENCLOSURE_URL, got ${dmg_url:-nothing}"
+else
+    [ "${TACK_FEED_URL-$feed_url}" = "$feed_url" ] ||
+        fail "$version has the feed $feed_url, but TACK_FEED_URL is $TACK_FEED_URL"
+    [ "${TACK_ENCLOSURE_URL-$dmg_url}" = "$dmg_url" ] ||
+        fail "$version has the image address $dmg_url, but TACK_ENCLOSURE_URL is $TACK_ENCLOSURE_URL"
+fi
+
+# Nothing is made in the release folder until its nearest existing folder turns out to be outside the
+# package. -ef compares files, not names, so another spelling of the package's path is refused too.
+parent=$root
+while [ ! -d "$parent" ]; do
+    [[ ! -e $parent && ! -L $parent && ${parent##*/} != .. ]] || fail "cannot make a release folder at $root"
+    parent=${parent%/*}
+    parent=${parent:-/}
+done
+parent=$(realpath "$parent")
+while [ "$parent" != / ]; do
+    [[ ! $parent -ef $package ]] || fail "TACK_RELEASE_DIR must be outside $package, got $root"
+    parent=${parent%/*}
+    parent=${parent:-/}
+done
+
+# A step works in a folder of its own, which goes on exit; only a finished result gets the step's name.
+dir=$root/$version
+out=$dir/$step
+tmp=
+new_version_folder=false
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+      if $new_version_folder; then rmdir "$dir"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$step" = stage ]; then
+    changes=$(git status --porcelain=v1 --untracked-files=all)
+    [ -z "$changes" ] || fail "$package has uncommitted changes:"$'\n'"$changes"
+    tag=$(git tag --list "v$version")
+    [ -z "$tag" ] || fail "$package already has the tag $tag"
+    [[ ! -e $dir && ! -L $dir ]] || fail "$dir is already there"
+    mkdir -p "$root"
+    mkdir -m 700 "$dir"
+    new_version_folder=true
+else
+    [[ -d $dir && ! -L $dir ]] || fail "$dir is not a folder; stage makes it"
+    [[ ! -e $out && ! -L $out ]] || fail "$out is already there"
+fi
+tmp=$(mktemp -d "$dir/.$step.XXXXXX")
+mkdir "$tmp/result"
+result=$(realpath "$tmp/result")
+app=$result/Tack.app
+image=$result/$dmg
+
+# Gives the result its name, then prints the command for the step in $1, if there is one.
+finish() {
+    mv "$result" "$out"
+    new_version_folder=false
+    echo "made $out"
+    if [ "$#" = 1 ]; then echo "next: scripts/release $1 $version"; fi
+}
+
+copy_app() {
+    [[ -d $1 && ! -L $1 ]] || fail "expected an app at $1"
+    ditto "$1" "$app"
+}
+
+# Prints the string $2 of the Info.plist of the app at $1.
+field() {
+    local plist=$1/Contents/Info.plist
+    plutil -extract "$2" raw -expect string -o - "$plist" || fail "could not read $2 from $plist as a string"
+}
+
+expect_field() {
+    local actual
+    actual=$(field "$1" "$2")
+    [ "$actual" = "$3" ] || fail "expected $2 of $1 to be $3, got $actual"
+}
+
+# Stops unless the app at $1 has Sparkle check an update's EdDSA signature before it opens the disk image.
+expect_verify_before_extraction() {
+    local value plist=$1/Contents/Info.plist
+    value=$(plutil -extract SUVerifyUpdateBeforeExtraction raw -expect bool -o - "$plist") ||
+        fail "could not read SUVerifyUpdateBeforeExtraction from $plist as a Boolean"
+    [ "$value" = true ] || fail "expected SUVerifyUpdateBeforeExtraction of $1 to be true, got $value"
+}
+
+# Stops when release/version changed after the app at $1 got its version and build number.
+expect_version() {
+    expect_field "$1" CFBundleShortVersionString "$version"
+    expect_field "$1" CFBundleVersion "$build"
+}
+
+# Stops unless $1 has a valid signature by a Developer ID Application certificate: an ad hoc signature
+# passes codesign's own checks. The two fields mark Apple's Developer ID authority and its Application
+# certificates. Further arguments go to codesign.
+expect_developer_id() {
+    local target=$1
+    local requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
+    requirement="$requirement and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    shift
+    codesign --verify --strict "$@" -R="$requirement" "$target" 2>&1 | diagnostics ||
+        fail "$target has no valid Developer ID Application signature"
+}
+
+expect_ticket() {
+    xcrun stapler validate "$1" 2>&1 | diagnostics || fail "$1 has no valid notarization ticket"
+}
+
+# Signs $1 with a timestamp. Further arguments go to codesign.
+sign_code() {
+    local target=$1 resolved
+    shift
+    resolved=$(realpath "$target")
+    [[ $resolved = "$result"/* ]] || fail "$target leads out of the copy, to $resolved"
+    codesign --force --sign "$TACK_DEVELOPER_IDENTITY" --timestamp "$@" "$target" 2>&1 | diagnostics ||
+        fail "could not sign $target"
+}
+
+# Submits $1 to Apple, waits, and staples the ticket to $2.
+notarize() {
+    local reply id status exit_code=0
+    reply=$(xcrun notarytool submit "$1" --keychain-profile "$TACK_NOTARY_PROFILE" --wait --output-format json \
+        2> >(diagnostics)) || exit_code=$?
+    # A submission that was rejected, or whose wait failed, still has an id, and Apple's reasons are in its log.
+    id=$(plutil -extract id raw -o - - <<< "$reply" 2> /dev/null) || id=
+    status=$(plutil -extract status raw -o - - <<< "$reply" 2> /dev/null) || status=
+    if [ "$exit_code" != 0 ] || [ "$status" != Accepted ]; then
+        diagnostics <<< "$reply"
+        if [ -n "$id" ]; then
+            echo "for the reasons: xcrun notarytool log $id --keychain-profile \"\$TACK_NOTARY_PROFILE\"" >&2
+        fi
+        fail "notarytool exited $exit_code with ${status:-no status} for $1"
+    fi
+    echo "Apple accepted $1 as submission $id"
+    xcrun stapler staple "$2" 2>&1 | diagnostics || fail "could not staple the ticket to $2"
+    expect_ticket "$2"
+    expect_developer_id "$2"
+}
+
+# Builds Tack and sets the version, the build number and the address of the feed in a copy.
+stage() {
+    local built plist=$app/Contents/Info.plist
+    built=$(scripts/build-app release) || fail "scripts/build-app release failed:"$'\n'"$built"
+    # The app's path is the last line build-app prints, after the output of the tools it runs.
+    copy_app "${built##*$'\n'}"
+    # Before the changes below break the app's own signature. Without --deep a damaged helper in
+    # Sparkle.framework passes, and the sign step would put a valid signature on it.
+    codesign --verify --deep --strict "$app" || fail "the copy of ${built##*$'\n'} is damaged"
+    plutil -replace CFBundleShortVersionString -string "$version" "$plist"
+    plutil -replace CFBundleVersion -string "$build" "$plist"
+    plutil -insert SUFeedURL -string "$feed_url" "$plist"
+    # Without it Sparkle can mount an image whose signature does not match before it refuses the update.
+    plutil -insert SUVerifyUpdateBeforeExtraction -bool true "$plist"
+    expect_version "$app"
+    expect_field "$app" SUFeedURL "$feed_url"
+    expect_verify_before_extraction "$app"
+    finish key
+}
+
+# 32 bytes in base64: the last letter before the = carries two zero bits.
+key_pattern='^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
+
+# Adds the public half of the key that signs updates. It is never printed and never an argument.
+key() {
+    local value plist=$app/Contents/Info.plist
+    copy_app "$dir/stage/Tack.app"
+    expect_version "$app"
+    # generate_keys prints its errors on standard output, where the key would be.
+    value=$("$bin/generate_keys" -p --account Tack 2> /dev/null) || {
+        if [[ $value =~ $key_pattern ]]; then value=; fi
+        fail "generate_keys could not read the key of the account Tack. $value"
+    }
+    [[ $value =~ $key_pattern ]] || fail "generate_keys did not print 32 bytes in base64"
+    printf 'Add :SUPublicEDKey string %s\nSave\nExit\n' "$value" | /usr/libexec/PlistBuddy "$plist" > /dev/null 2>&1 ||
+        fail "could not add SUPublicEDKey to $plist"
+    [[ $(field "$app" SUPublicEDKey) = "$value" ]] ||
+        fail "SUPublicEDKey in $plist is not the key generate_keys printed"
+    finish sign
+}
+
+# Signs the code in the app from the inside out, so each signature seals the ones below it.
+sign() {
+    local address sparkle=$app/Contents/Frameworks/Sparkle.framework
+    copy_app "$dir/key/Tack.app"
+    expect_version "$app"
+    address=$(field "$app" SUFeedURL)
+    if [ "$version" = 2026.12.1 ]; then
+        [[ $address =~ $https ]] || fail "expected SUFeedURL of $app to be an https address, got $address"
+    else
+        expect_field "$app" SUFeedURL "$feed_url"
+    fi
+    [[ $(field "$app" SUPublicEDKey) =~ $key_pattern ]] || fail "SUPublicEDKey of $app is not 32 bytes in base64"
+    expect_verify_before_extraction "$app"
+    # Checked before the new signatures replace these two: damaged code passes every check once it is signed again.
+    codesign --verify --deep --strict "$sparkle" || fail "$sparkle is damaged"
+    codesign --verify --strict "$app/Contents/Helpers/tack" || fail "$app/Contents/Helpers/tack is damaged"
+    sign_code "$sparkle/Versions/B/XPCServices/Downloader.xpc" --options runtime --preserve-metadata=entitlements
+    sign_code "$sparkle/Versions/B/XPCServices/Installer.xpc" --options runtime
+    sign_code "$sparkle/Versions/B/Autoupdate" --options runtime
+    sign_code "$sparkle/Versions/B/Updater.app" --options runtime
+    sign_code "$sparkle" --options runtime
+    sign_code "$app/Contents/Helpers/tack" --options runtime
+    sign_code "$app" --options runtime
+    expect_developer_id "$app" --deep
+    finish notarize-app
+}
+
+# Apple takes an app in an archive; the ticket goes on the app itself.
+notarize_app() {
+    copy_app "$dir/sign/Tack.app"
+    expect_version "$app"
+    expect_developer_id "$app" --deep
+    ditto -c -k --keepParent "$app" "$tmp/Tack.zip"
+    notarize "$tmp/Tack.zip" "$app"
+    spctl --assess --type execute "$app" 2>&1 | diagnostics || fail "Gatekeeper refuses $app"
+    finish image
+}
+
+# Makes and signs the disk image people download: the app and a link to Applications.
+image() {
+    local notarized=$dir/notarize-app/Tack.app
+    expect_version "$notarized"
+    expect_developer_id "$notarized" --deep
+    expect_ticket "$notarized"
+    mkdir "$tmp/volume"
+    ditto "$notarized" "$tmp/volume/Tack.app"
+    ln -s /Applications "$tmp/volume/Applications"
+    hdiutil create -volname Tack -srcfolder "$tmp/volume" -format UDZO "$image"
+    sign_code "$image"
+    expect_developer_id "$image"
+    hdiutil verify "$image"
+    finish notarize-image
+}
+
+notarize_image() {
+    ditto "$dir/image/$dmg" "$image"
+    expect_developer_id "$image"
+    notarize "$image" "$image"
+    spctl --assess --type open --context context:primary-signature "$image" 2>&1 | diagnostics ||
+        fail "Gatekeeper refuses $image"
+    hdiutil verify "$image"
+    finish feed
+}
+
+# Signs the finished image for Sparkle and writes the feed that offers it.
+feed() {
+    local file=$dir/notarize-image/$dmg feed_file=$result/appcast.xml
+    local signature length digest date escaped
+    # The app in the image is the one of the notarize-app step.
+    expect_version "$dir/notarize-app/Tack.app"
+    expect_developer_id "$file"
+    expect_ticket "$file"
+    # sign_update prints its errors on standard output.
+    signature=$("$bin/sign_update" -p --account Tack "$file") || fail "sign_update could not sign $file. $signature"
+    # 64 bytes in base64: the last letter before the == carries four zero bits.
+    [[ $signature =~ ^[A-Za-z0-9+/]{85}[AQgw]==$ ]] || fail "sign_update did not print a 64-byte signature for $file"
+    length=$(stat -f %z "$file")
+    digest=$(shasum -a 256 < "$file")
+    date=$(date -u '+%a, %d %b %Y %H:%M:%S +0000')
+    escaped=${dmg_url//&/&amp;}
+    cat > "$feed_file" << XML
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Tack</title>
+    <item>
+      <title>Tack $version</title>
+      <pubDate>$date</pubDate>
+      <sparkle:version>$build</sparkle:version>
+      <sparkle:shortVersionString>$version</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+      <enclosure url="$escaped" length="$length" type="application/octet-stream" sparkle:edSignature="$signature"/>
+    </item>
+  </channel>
+</rss>
+XML
+    xmllint --noout "$feed_file"
+    echo "$file has SHA-256 ${digest%% *} and $length bytes"
+    finish
+}
+
+"${step//-/_}"

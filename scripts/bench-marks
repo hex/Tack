@@ -1,0 +1,1987 @@
+#!/bin/bash
+# Runs the traced bench matrix unattended (docs/REFERENCE.md, "Traced bench matrix"). For each scheduled launch
+# it records every process with xctrace, opens one fixture board in this checkout's release Tack.app
+# in bench mode, starts the path, reads the app's peak footprint once, exports five tables of the
+# recording, keeps the recording and its raw trace, and judges the run with bench-report and
+# bench-marks-report. Prints a tab-separated table of every scheduled launch at the end and keeps it
+# in OUTPUT beside each run's evidence.
+#
+# usage: scripts/bench-marks [--smoke] FIXTURES OUTPUT
+#
+# FIXTURES is the folder the fixture commands in docs/REFERENCE.md made; OUTPUT a new folder, or the OUTPUT of a
+# stopped collection to restart it. Exits 0 when every launch ran with valid evidence and no control
+# or coarse run missed, 1 on an execution error or invalid evidence, 2 on bad usage or a failed
+# preflight, 3 when a control or coarse run missed, 130 when interrupted.
+set -euo pipefail
+umask 077
+
+usage="usage: scripts/bench-marks [--smoke] FIXTURES OUTPUT"
+
+# Limits in seconds of the waits of one launch.
+readonly limit_notification=30 limit_markers=90 limit_publication=30 limit_peak=5
+readonly limit_recorder_stop=600 limit_app_exit=30 limit_export=45 limit_report=45 limit_list=45
+# Limit in seconds of each command bench-marks waits on in the foreground, cut short by a deadline
+# given with it.
+readonly limit_tool=45
+# Space one launch adds to OUTPUT and keeps there, in bytes: its trace bundle, its raw trace and its
+# exports, none of which bench-marks removes. Measured bytes in this OUTPUT raise each allowance but the margin.
+readonly allowance_bundle=1740000000 allowance_ktrace=5523620184 allowance_exports=1073741824
+readonly margin_bytes=1073741824 floor_minimum_bytes=10737418240
+# The volume that holds the system's own files and swap, and the free space it must keep: a launch
+# starts only when its peak leaves this much there, and stops when a wait finds less.
+readonly data_volume=/System/Volumes/Data stop_line_bytes=8589934592
+# How far the wall clock may move against the monotonic clock over one recording before the times
+# of the files in the temporary folder can no longer be placed in it.
+readonly clock_drift_limit_ns=1000000000
+readonly watch_run=corner-c-coarse-1
+readonly lstart_pattern='^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
+
+usage_error() {
+    echo "bench-marks: $1" >&2
+    echo "$usage" >&2
+    exit 2
+}
+
+# Refuses the collection before its attempt starts, writing nothing in OUTPUT: prints the cause, and the
+# table's header and PREFLIGHT row alone, to the console, with control characters in the cause made
+# spaces, and exits 2. The exit handler marks a collection this invocation claimed stopped again. A
+# usage error prints the usage instead.
+refuse_collection() {
+    local cause=${1//[[:cntrl:]]/ }
+    echo "ERROR PREFLIGHT: $cause" >&2
+    printf 'run\tattempt\tpid\tpolicy\tlate\tlost\tholes\tpeakBytes\tbudgetBytes\tworstRecoveryMs\tcoarseUsed\tstatus\tcause\n'
+    printf 'PREFLIGHT\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tERROR\t%s\n' "$cause"
+    exit 2
+}
+
+mode=full
+if [ "$#" -ge 1 ] && [ "$1" = --smoke ]; then
+    mode=smoke
+    shift
+fi
+[ "$#" -eq 2 ] || usage_error "expected FIXTURES and OUTPUT"
+fixtures=$1
+output=$2
+for argument in "$fixtures" "$output"; do
+    case "$argument" in
+        -*) usage_error "unknown option $argument" ;;
+        /*) ;;
+        *) usage_error "not an absolute path: $argument" ;;
+    esac
+done
+case "$0" in
+    */*) ;;
+    *) usage_error "run it by its path, as scripts/bench-marks" ;;
+esac
+
+# Every outside command, by the path PATH gives it now, in a variable of the same name.
+tool_names="cp date df find footprint getconf git id jq kill mkdir mktemp notifyutil perl pgrep ps realpath rm rmdir shasum sleep stat sw_vers system_profiler xcrun xmllint"
+for name in $tool_names; do
+    path=$(type -P "$name") || refuse_collection "$name is not on PATH"
+    printf -v "$name" '%s' "$path"
+done
+
+# Runs COMMAND in the foreground for at most limit_tool seconds, and never past UNTIL_NS on the
+# monotonic clock when UNTIL_NS is not 0: perl sets the process's own real-time timer to the time left
+# and becomes COMMAND, which the timer ends. bench-marks sends no signal for it, and anything COMMAND
+# started is left as it is. Returns COMMAND's status, or 124, printing why, when no time was left to
+# start it or the timer ended it.
+run_until() {
+    local status=0
+    "$perl" -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,setitimer,ITIMER_REAL -e '
+        my ($until, $limit) = splice @ARGV, 0, 2;
+        my $left = $limit;
+        if ($until != 0) {
+            my $remaining = ($until - clock_gettime(CLOCK_MONOTONIC) * 1e9) / 1e9;
+            $left = $remaining if $remaining < $left;
+        }
+        exit 124 if $left < 0.000001;
+        $SIG{ALRM} = "DEFAULT";
+        setitimer(ITIMER_REAL, $left);
+        exec { $ARGV[0] } @ARGV or die "bench-marks: cannot run $ARGV[0]: $!\n";' -- "$1" "$limit_tool" "${@:2}" || status=$?
+    case "$status" in
+        124) echo "bench-marks: no time was left to run ${2##*/}" >&2 ;;
+        142)
+            echo "bench-marks: ${2##*/} ran out of time and was stopped" >&2
+            status=124
+            ;;
+    esac
+    return "$status"
+}
+
+# Routes the commands bench-marks waits on in the foreground through run_until: afterwards the variable
+# of each names a function that runs it, by the path then kept in NAME_path, for at most limit_tool
+# seconds.
+bound_tools() {
+    local name
+    for name in cp date df find getconf git id jq mkdir mktemp notifyutil pgrep ps realpath rm rmdir \
+        shasum stat sw_vers system_profiler xmllint; do
+        printf -v "${name}_path" '%s' "${!name}"
+        printf -v "$name" 'bounded_%s' "$name"
+    done
+}
+bounded_cp() { run_until 0 "$cp_path" "$@"; }
+bounded_date() { run_until 0 "$date_path" "$@"; }
+bounded_df() { run_until 0 "$df_path" "$@"; }
+bounded_find() { run_until 0 "$find_path" "$@"; }
+bounded_getconf() { run_until 0 "$getconf_path" "$@"; }
+bounded_git() { run_until 0 "$git_path" "$@"; }
+bounded_id() { run_until 0 "$id_path" "$@"; }
+bounded_jq() { run_until 0 "$jq_path" "$@"; }
+bounded_mkdir() { run_until 0 "$mkdir_path" "$@"; }
+bounded_mktemp() { run_until 0 "$mktemp_path" "$@"; }
+bounded_notifyutil() { run_until 0 "$notifyutil_path" "$@"; }
+bounded_pgrep() { run_until 0 "$pgrep_path" "$@"; }
+bounded_ps() { run_until 0 "$ps_path" "$@"; }
+bounded_realpath() { run_until 0 "$realpath_path" "$@"; }
+bounded_rm() { run_until 0 "$rm_path" "$@"; }
+bounded_rmdir() { run_until 0 "$rmdir_path" "$@"; }
+bounded_shasum() { run_until 0 "$shasum_path" "$@"; }
+bounded_stat() { run_until 0 "$stat_path" "$@"; }
+bounded_sw_vers() { run_until 0 "$sw_vers_path" "$@"; }
+bounded_system_profiler() { run_until 0 "$system_profiler_path" "$@"; }
+bounded_xmllint() { run_until 0 "$xmllint_path" "$@"; }
+
+root=$(cd "${0%/*}/.." && pwd -P)
+release="$root/.build/release"
+app="$release/Tack.app"
+tackbin="$app/Contents/Helpers/tack"
+benchreport="$release/bench-report"
+analyzer="$release/bench-marks-report"
+
+# The gates every live launch needs that bench-marks cannot meet, one line each. A collection starts
+# only when this prints nothing; no flag skips a gate.
+unmet_launch_gates() {
+    echo "no approved, bounded probe shows the recorder writes its raw trace to RUN/tmp and nowhere else"
+    echo "no supervisor holds the recorder and its helpers from their start through their signals and reaping"
+    echo "Tack offers no start handshake bound to this launch, and bench-marks signals no process by its ID alone"
+    echo "Tack logs no measured tile dimensions or render scales for window 1"
+}
+
+# Exits 2 before OUTPUT, a tool or the app is touched while any launch gate is unmet, naming each.
+require_launch_gates() {
+    local gates
+    gates=$(unmet_launch_gates)
+    [ -n "$gates" ] || return 0
+    echo "ERROR PREFLIGHT: live collection is blocked until these gates are met:" >&2
+    while IFS= read -r gate; do
+        echo "  $gate" >&2
+    done <<<"$gates"
+    exit 2
+}
+
+fixtures_real=$("$realpath" "$fixtures" 2>/dev/null) || usage_error "FIXTURES does not exist: $fixtures"
+[ -d "$fixtures_real" ] || usage_error "FIXTURES is not a folder: $fixtures"
+while [ "$output" != / ] && [ "${output%/}" != "$output" ]; do
+    output=${output%/}
+done
+output_parent=${output%/*}
+[ -n "$output_parent" ] || output_parent=/
+output_parent=$("$realpath" "$output_parent" 2>/dev/null) || usage_error "the folder OUTPUT goes in does not exist: $output"
+output="$output_parent/${output##*/}"
+case "$output/" in "$fixtures_real"/*) usage_error "OUTPUT is inside FIXTURES: $output" ;; esac
+case "$fixtures_real/" in "$output"/*) usage_error "FIXTURES is inside OUTPUT: $output" ;; esac
+manifest="$output/manifest.json"
+require_launch_gates
+bound_tools
+if [ -e "$output" ] || [ -L "$output" ]; then
+    if [ -L "$output" ] || [ ! -d "$output" ] || [ ! -f "$manifest" ] || [ -L "$manifest" ]; then
+        usage_error "OUTPUT exists and holds no bench-marks collection: $output"
+    fi
+    # Only this user may write in OUTPUT, as when bench-marks made it, so what it removes there is its own.
+    [ -O "$output" ] && [ "$("$stat" -f %Lp -- "$output")" = 700 ] ||
+        usage_error "OUTPUT is not this user's with mode 700, as bench-marks makes it: $output"
+    restart=1
+else
+    [ -w "$output_parent" ] || usage_error "cannot write in $output_parent"
+    "$mkdir" -m 700 "$output" || usage_error "cannot create OUTPUT: $output"
+    restart=0
+fi
+lock="$output/.lock"
+"$mkdir" "$lock" 2>/dev/null ||
+    usage_error "OUTPUT is in use by another bench-marks run, or by one that stopped without removing $lock"
+
+# What the launch in progress owns, for fail and the exit handler. run_dir is empty between launches.
+run_id="" run_dir="" key="" listener_pid="" recorder_pid="" recorder_interrupted=0 limited_pid="" tmp_dir=""
+tack_pid="" tack_lstart="" tack_comm="" tack_dispatched=0 retention_recorded=0 ktrace_path="" ktrace_before_idents=""
+attempt_number="" attempt_dir="" collection_claimed=0 finished=0 failing=0 open_phases="" limited_name="" held_signal="" space_watch_ns=0 space_reported=0
+
+# Releases OUTPUT when this script exits. An attempt that stops on an unexpected error first does
+# what fail does, so its launch's evidence and the table are still written, and exits 1.
+on_exit() {
+    local status=$?
+    set +e
+    if [ "$finished" = 0 ] && [ -n "$attempt_number" ]; then
+        if [ "$failing" = 0 ] && [ -n "$run_dir" ]; then
+            failing=1
+            echo "ERROR $run_id: bench-marks stopped on an unexpected error (exit $status)" >&2
+            finalize_owned
+            close_open_phases failed
+            measure_partials
+            record_result ERROR "bench-marks stopped on an unexpected error (exit $status)"
+        fi
+        [ -n "$run_dir" ] || [ -z "$limited_pid" ] || stop_child "$limited_pid" "$limited_name"
+        write_attempt_end 1
+        release_lock
+        exit 1
+    fi
+    # A collection this invocation marked running, stopped before its attempt was recorded.
+    [ "$finished" = 1 ] || [ "$collection_claimed" = 0 ] || manifest_update '.state = "stopped"'
+    release_lock
+}
+
+# Removes the lock folder, which holds nothing while bench-marks owns it; anything put there keeps it.
+release_lock() {
+    "$rmdir" -- "$lock" 2>/dev/null ||
+        echo "bench-marks: $lock is not the empty folder bench-marks made, so it was kept; remove it once its contents are checked" >&2
+}
+trap on_exit EXIT
+
+# An operator's INT, TERM or HUP. The recorder runs in a process group of its own, so a terminal's
+# interrupt reaches only this script; the recorder gets its one SIGINT from finalize_owned.
+on_signal() {
+    trap '' INT TERM HUP
+    if [ -n "$run_dir" ]; then
+        fail INVALID "interrupted by the operator ($1)" 130
+    fi
+    echo "bench-marks: interrupted by the operator ($1)" >&2
+    stop_listener
+    [ -z "$limited_pid" ] || stop_child "$limited_pid" "$limited_name"
+    [ -n "$attempt_number" ] || exit 130
+    end_attempt 130
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+
+# Sets now_ns, monotonic nanoseconds, and now_utc, the UTC time to the millisecond.
+now() {
+    local line
+    line=$("$perl" -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,time -MPOSIX=strftime -e \
+        'my $m = clock_gettime(CLOCK_MONOTONIC); my $t = time; printf "%.0f %s.%03dZ\n", $m * 1e9, strftime("%Y-%m-%dT%H:%M:%S", gmtime($t)), int(($t - int($t)) * 1000)')
+    now_ns=${line%% *}
+    now_utc=${line#* }
+}
+
+# Runs COMMAND with its output in a new private temporary file beside FILE, which mktemp makes
+# exclusively under a name of its own, so no entry already there can redirect the write; then renames
+# it over FILE with publish_file. Returns 1, leaving FILE as it was and removing the temporary file,
+# when either step fails.
+write_file() {
+    local file=$1 temporary
+    shift
+    temporary=$("$mktemp" "$file.XXXXXX") || return 1
+    if "$@" >"$temporary" && publish_file "$temporary" "$file"; then
+        return 0
+    fi
+    "$rm" -f -- "$temporary"
+    return 1
+}
+
+# Renames TEMPORARY over FILE in one step: rename(2) replaces a link at FILE rather than writing where
+# it points, and refuses a folder there. Returns 1, leaving both as they were, when it cannot.
+publish_file() {
+    "$perl" -e 'rename($ARGV[0], $ARGV[1]) or die "bench-marks: cannot rename $ARGV[0] to $ARGV[1]: $!\n"' "$1" "$2"
+}
+
+# Applies the jq FILTER to the manifest and replaces it at once; further arguments go to jq first. When
+# jq or the replacement fails, the manifest keeps its last state and this returns 1.
+manifest_update() {
+    local filter=$1
+    shift
+    if ! write_file "$manifest" "$jq" "$@" "$filter" "$manifest"; then
+        echo "bench-marks: could not update manifest.json, which keeps its last state" >&2
+        return 1
+    fi
+}
+
+# Facts and events of the launch in progress, one JSON line each, gathered into result.json.
+fact() {
+    "$jq" -n -c --arg key "$1" --argjson value "$2" '{key: $key, value: $value}' >>"$run_dir/facts.jsonl"
+}
+fact_string() {
+    "$jq" -n -c --arg key "$1" --arg value "$2" '{key: $key, value: $value}' >>"$run_dir/facts.jsonl"
+}
+event() {
+    now
+    "$jq" -n -c --arg event "$1" --arg detail "${2-}" --arg utc "$now_utc" --argjson ns "$now_ns" \
+        '{event: $event, utc: $utc, ns: $ns} + (if $detail == "" then {} else {detail: $detail} end)' \
+        >>"$run_dir/events.jsonl"
+}
+# An event of the launch in progress, when one is; nothing between launches.
+event_if_run() {
+    [ -z "$run_dir" ] || event "$@"
+}
+
+# Phases of a launch with their limits. A phase is open from phase_open NAME LIMIT STATUS to
+# phase_close; two can be open at once, so each is kept as a line NAME|LIMIT|START_NS|START_UTC|STATUS.
+# STATUS, INVALID or ERROR, is how the launch ends when the phase runs past its limit.
+phase_open() {
+    now
+    open_phases+="$1|$2|$now_ns|$now_utc|$3"$'\n'
+}
+phase_find() {
+    local line name
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if [ "${line%%|*}" = "$1" ]; then
+            IFS='|' read -r name phase_limit phase_start_ns phase_start_utc phase_status <<<"$line"
+            return 0
+        fi
+    done <<<"$open_phases"
+    return 1
+}
+# Sets deadline_ns, when the open phase NAME runs out.
+phase_deadline() {
+    phase_find "$1"
+    deadline_ns=$((phase_start_ns + phase_limit * 1000000000))
+}
+# Closes the open phase NAME with OUTCOME. One that ends past its limit, however it ended, is a timeout:
+# a wait that woke after its deadline cannot count as on time.
+phase_close() {
+    phase_find "$1" || return 0
+    now
+    [ "$now_ns" -le "$((phase_start_ns + phase_limit * 1000000000))" ] || phase_timeout "$1"
+    phase_record "$1" "$2"
+}
+# Records the open phase NAME as a timeout and ends the launch with the phase's STATUS: a wait that
+# sees the deadline pass and a completion that comes after it end the launch the same way.
+phase_timeout() {
+    local status limit
+    phase_find "$1"
+    status=$phase_status limit=$phase_limit
+    phase_record "$1" timeout
+    fail "$status" "timeout $1 after ${limit}s"
+}
+phase_record() {
+    local line rest=""
+    phase_find "$1" || return 0
+    now
+    "$jq" -n -c --arg phase "$1" --arg outcome "$2" --arg startUtc "$phase_start_utc" --arg endUtc "$now_utc" \
+        --argjson startNs "$phase_start_ns" --argjson endNs "$now_ns" --argjson limit "$phase_limit" \
+        '{phase: $phase, startUtc: $startUtc, endUtc: $endUtc, startNs: $startNs, endNs: $endNs,
+          elapsedMs: ((($endNs - $startNs) / 1000000) | floor), limitSeconds: $limit, outcome: $outcome}' \
+        >>"$run_dir/phases.jsonl"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        [ "${line%%|*}" = "$1" ] || rest+="$line"$'\n'
+    done <<<"$open_phases"
+    open_phases=$rest
+}
+close_open_phases() {
+    while [ -n "$open_phases" ]; do
+        phase_record "${open_phases%%|*}" "$1"
+    done
+}
+
+# Whether PID is a child of this script that has not exited: 0 when ps names this script as its
+# parent and the process is no zombie, 1 when no process has PID or it is not this script's child,
+# 2 when ps cannot tell, also when it has not answered by DEADLINE_NS, when one is given.
+owned_child() {
+    local out status=0 parent state
+    out=$(run_until "${2:-0}" "$ps_path" -o ppid=,stat= -p "$1" 2>/dev/null) || status=$?
+    if [ "$status" = 1 ] && [ -z "$out" ]; then
+        return 1
+    fi
+    [ "$status" = 0 ] || return 2
+    read -r parent state <<<"$out"
+    [ "$parent" = "$$" ] || return 1
+    case "$state" in
+        Z*) return 1 ;;
+    esac
+    return 0
+}
+
+# Whether PID, a child of this script, may still run: false only once ps shows no child of this script
+# with PID and no process has PID at all, so that wait never blocks on a child still running. ps gets
+# until DEADLINE_NS, when one is given.
+child_running() {
+    local status=0
+    owned_child "$1" "${2:-0}" || status=$?
+    [ "$status" = 1 ] || return 0
+    kill -0 "$1" 2>/dev/null
+}
+
+# Sends SIGNAL to PID only while PID is still this script's child. Returns 0 when kill delivered it;
+# 1, sending nothing, when ps shows PID is not this script's child; 2, sending nothing, when ps
+# cannot tell; 3 when kill failed to deliver it to this script's child.
+signal_child() {
+    local status=0
+    owned_child "$2" || status=$?
+    [ "$status" = 0 ] || return "$status"
+    "$kill" "-$1" "$2" || return 3
+}
+
+# Why SIGNAL did not reach NAME, PID, from the status signal_child returned.
+unsent_reason() {
+    case "$1" in
+        1) echo "ps shows $2 $3 is not this script's child, so it got no SIG$4" ;;
+        2) echo "ps could not tell whether $2 $3 is this script's child, so it got no SIG$4" ;;
+        *) echo "kill could not deliver SIG$4 to $2 $3, this script's child" ;;
+    esac
+}
+
+# Waits until DEADLINE_NS for PID, a child of this script, to exit. Sets child_status and returns 0
+# when it did; returns 1 when it may still run.
+wait_until() {
+    local pid=$1
+    while child_running "$pid" "$2"; do
+        watch_space
+        now
+        [ "$now_ns" -le "$2" ] || return 1
+        "$sleep" 0.1
+    done
+    child_status=0
+    wait "$pid" || child_status=$?
+}
+
+# Waits up to LIMIT seconds for PID, a child of this script, to exit, as wait_until does.
+wait_child() {
+    now
+    wait_until "$1" "$((now_ns + $2 * 1000000000))"
+}
+
+# Holds INT, TERM and HUP while a child starts, so its PID is stored before on_signal can run;
+# release_signals then handles a held one.
+hold_signals() {
+    held_signal=""
+    trap 'held_signal=INT' INT
+    trap 'held_signal=TERM' TERM
+    trap 'held_signal=HUP' HUP
+}
+release_signals() {
+    if [ "$failing" = 1 ]; then
+        trap '' INT TERM HUP
+        return 0
+    fi
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    trap 'on_signal HUP' HUP
+    [ -z "$held_signal" ] || on_signal "$held_signal"
+}
+
+# Stops PID, a child of this script running NAME, with one SIGTERM and waits 5 s for it to exit. One
+# still running then is reported and recorded, never killed.
+stop_child() {
+    local since="5 s after SIGTERM" status=0
+    signal_child TERM "$1" || status=$?
+    if [ "$status" = 0 ]; then
+        event_if_run childStopped "$2"
+    else
+        since="5 s later; $(unsent_reason "$status" "$2" "$1" TERM)"
+    fi
+    if ! wait_child "$1" 5; then
+        echo "bench-marks: $2 ($1) still runs $since; bench-marks leaves it" >&2
+        event_if_run childLeftRunning "$2"
+        record_left_running "$1" "$2"
+    fi
+}
+
+# Records PID, a child of this script running NAME that may outlive it, in the attempt's leftRunning
+# with its start time as ps prints it, so a restart waits for it to exit.
+record_left_running() {
+    manifest_update '.attempts[-1].leftRunning += [{name: $name, pid: $pid, started: $started}]' \
+        --arg name "$2" --argjson pid "$1" --arg started "$(started_at "$1")"
+}
+
+# When the process PID started, as ps prints it; empty when ps shows no process with PID.
+started_at() {
+    LC_ALL=C "$ps" -o lstart= -p "$1" 2>/dev/null || true
+}
+
+# Refuses a restart while a process an earlier attempt left running may still run: one whose record
+# lacks its start time, one ps cannot read, or one ps still shows with the recorded start. One ps shows
+# no process for, or another process with its PID, has exited.
+check_survivors() {
+    local survivors name pid started out status
+    survivors=$("$jq" -r '.attempts[].leftRunning // [] | .[] | [.name, .pid, .started] | @tsv' "$manifest") ||
+        refuse_collection "cannot read the processes earlier attempts left running from manifest.json"
+    while IFS=$'\t' read -r name pid started; do
+        [ -n "$name$pid$started" ] || continue
+        [ -n "$started" ] ||
+            refuse_collection "$name ($pid), which an earlier attempt left running, has no recorded start, so bench-marks cannot tell it has exited"
+        status=0
+        out=$(LC_ALL=C "$ps" -o lstart= -p "$pid" 2>/dev/null) || status=$?
+        [ "$status" = 1 ] && [ -z "$out" ] && continue
+        [ "$status" = 0 ] ||
+            refuse_collection "ps could not read $name ($pid), which an earlier attempt left running; restart once ps shows it has exited"
+        [ "$out" != "$started" ] ||
+            refuse_collection "$name ($pid), which an earlier attempt left running, still runs; restart once it has exited"
+    done <<<"$survivors"
+}
+
+# Runs a command with its output appended to OUT and its errors to ERR, for at most LIMIT seconds.
+# Sets limited_status to its exit status, or to timeout after stopping it with stop_child.
+run_limited() {
+    local limit=$1 out=$2 err=$3
+    shift 3
+    limited_name=${1##*/}
+    hold_signals
+    "$@" >>"$out" 2>>"$err" &
+    limited_pid=$!
+    release_signals
+    if wait_child "$limited_pid" "$limit"; then
+        limited_status=$child_status
+    else
+        limited_status=timeout
+        stop_child "$limited_pid" "$limited_name"
+    fi
+    limited_pid=""
+}
+
+# Reads PID's start time and executable with ps. Sets id_lstart, id_start in epoch seconds and
+# id_comm and returns 0; returns 1 when no process has PID, which ps shows by exiting 1 and printing
+# nothing. Any other failure, or an answer that is not one start time and one executable, fails the
+# launch: ps that cannot tell never counts as a process gone.
+read_identity() {
+    local out rest status=0
+    out=$(LC_ALL=C "$ps" -o lstart= -o comm= -p "$1" 2>&1) || status=$?
+    if [ "$status" = 1 ] && [ -z "$out" ]; then
+        return 1
+    fi
+    [ "$status" = 0 ] || fail ERROR "ps could not read PID $1 (exit $status)"
+    case "$out" in *$'\n'*) fail INVALID "ps printed more than one line for PID $1" ;; esac
+    id_lstart=${out:0:24}
+    rest=${out:24}
+    if ! [[ $id_lstart =~ $lstart_pattern ]] || [ "${rest:0:1}" != " " ]; then
+        fail INVALID "ps printed no start time and executable for PID $1"
+    fi
+    id_comm=${rest#"${rest%%[! ]*}"}
+    id_start=$(LC_ALL=C "$date" -j -f '%a %b %e %H:%M:%S %Y' "$id_lstart" +%s) ||
+        fail INVALID "date could not read the start time of PID $1"
+}
+
+# Whether the launched app still runs as the process identified at launch: sets tack_state to alive,
+# gone or changed.
+read_tack_state() {
+    if read_identity "$tack_pid"; then
+        if [ "$id_lstart" = "$tack_lstart" ] && [ "$id_comm" = "$tack_comm" ]; then
+            tack_state=alive
+        else
+            tack_state=changed
+        fi
+    else
+        tack_state=gone
+    fi
+}
+
+# Exit 0 when pgrep finds a process named NAME, 1 when none, 2 when pgrep failed. Prints nothing.
+process_named() {
+    local status=0
+    "$pgrep" -x "$1" >/dev/null 2>&1 || status=$?
+    case "$status" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# The larger of two byte counts.
+larger() {
+    if [ "$1" -ge "$2" ]; then echo "$1"; else echo "$2"; fi
+}
+
+# Available unprivileged bytes on the volume that holds PATH, from df's 1024-byte blocks.
+available_bytes() {
+    local out line available
+    out=$("$df" -P -k "$1") || return 1
+    line=${out#*$'\n'}
+    [ "$line" != "$out" ] || return 1
+    case "$line" in *$'\n'*) return 1 ;; esac
+    read -r _ _ _ available _ <<<"$line"
+    [[ $available =~ ^[0-9]{1,15}$ ]] || return 1
+    echo "$((10#$available * 1024))"
+}
+
+# Converts a stat time, seconds and nine digits of nanoseconds, to nanoseconds in stamp. Returns 1
+# when it has no nanoseconds.
+stamp_to_ns() {
+    [[ $1 =~ ^[0-9]{1,11}\.[0-9]{9}$ ]] || return 1
+    stamp=$((10#${1%.*} * 1000000000 + 10#${1#*.}))
+}
+
+# The wall clock as the file system stamps files, in nanoseconds: sets wall_ns from a new file's
+# modification time, so it compares exactly with the times of the files in the temporary folder.
+wall_stamp() {
+    local raw
+    (set -C && : >"$1") 2>/dev/null || fail ERROR "cannot create $1 as a new file"
+    raw=$("$stat" -f %Fm -- "$1")
+    "$rm" -f -- "$1"
+    stamp_to_ns "$raw" || fail ERROR "stat gave $raw for $1, not seconds with nanoseconds"
+    wall_ns=$stamp
+}
+
+# Whether LIST, newline-separated with a newline at each end, holds the line ITEM.
+listed() {
+    case "$2" in *$'\n'"$1"$'\n'*) return 0 ;; esac
+    return 1
+}
+
+# The SHA-256 of a file.
+sha256() {
+    local out
+    out=$("$shasum" -a 256 -- "$1") || return 1
+    echo "${out%% *}"
+}
+
+# Bytes of the regular files under PATH, links not followed; 0 when PATH is gone. Returns 1, printing
+# nothing, when find or stat fails or gives a size that is not a byte count.
+tree_bytes() {
+    local sizes size total=0
+    if [ -e "$1" ] && [ ! -L "$1" ]; then
+        sizes=$("$find" -P "$1" -type f -exec "$stat_path" -f %z -- {} +) || return 1
+        while IFS= read -r size; do
+            [ -n "$size" ] || continue
+            [[ $size =~ ^[0-9]{1,15}$ ]] || return 1
+            total=$((total + size))
+        done <<<"$sizes"
+    fi
+    echo "$total"
+}
+
+# The built-in display as system_profiler lists it: sets display_json, or fails the preflight when
+# the Mac has no single built-in display at 120 Hz. Other displays are left out.
+read_display() {
+    local raw count
+    raw=$("$system_profiler" SPDisplaysDataType -json 2>/dev/null) || preflight_fail "system_profiler could not list the displays"
+    display_json=$(printf '%s' "$raw" | "$jq" -c '[.SPDisplaysDataType[] | .sppci_model as $gpu | .sppci_cores as $cores
+        | (.spdisplays_ndrvs // [])[] | select(.spdisplays_connection_type == "spdisplays_internal")
+        | {gpu: $gpu, gpuCores: $cores, name: ._name, resolution: ._spdisplays_resolution,
+           pixels: ._spdisplays_pixels, main: (.spdisplays_main == "spdisplays_yes"),
+           backingScale: ((._spdisplays_pixels | split(" x ")[0] | tonumber)
+                          / (._spdisplays_resolution | split(" x ")[0] | tonumber))}]') ||
+        preflight_fail "system_profiler listed the displays in a form bench-marks cannot read"
+    count=$("$jq" 'length' <<<"$display_json")
+    [ "$count" = 1 ] || preflight_fail "expected one built-in display, system_profiler lists $count"
+    "$jq" -e '.[0].resolution | endswith("@ 120.00Hz")' <<<"$display_json" >/dev/null ||
+        preflight_fail "the built-in display does not run at 120 Hz: $("$jq" -r '.[0].resolution' <<<"$display_json")"
+    display_json=$("$jq" -c '.[0]' <<<"$display_json")
+}
+
+# Fingerprints of the binaries and script a collection must keep: sets build_json.
+read_build() {
+    local name file sum fields=""
+    for name in Tack default.metallib tack bench-report bench-marks-report bench-marks; do
+        case "$name" in
+            Tack) file=$expected_exe ;;
+            default.metallib) file="$app/Contents/Resources/default.metallib" ;;
+            tack) file=$tackbin ;;
+            bench-report) file=$benchreport ;;
+            bench-marks-report) file=$analyzer ;;
+            bench-marks) file="$root/scripts/bench-marks" ;;
+        esac
+        sum=$(sha256 "$file") || preflight_fail "cannot read $file"
+        fields+="$("$jq" -n -c --arg name "$name" --arg sum "$sum" '{($name): $sum}')"
+    done
+    build_json=$("$jq" -s -c 'add' <<<"$fields")
+}
+
+# Sets fixture_files_json, the SHA-256 of each fixture file a launch reads, by its path in FIXTURES: the
+# five JSON files, each board's board.json and every image a board.json names, by name. A board or
+# images folder that is a link, or an image named outside images/ or that is not a regular file there,
+# returns 1 with fixture_fault naming it, as does a file that cannot be read; the caller decides what that
+# stops. Reading every image warms the file cache before each launch.
+read_fixture_files() {
+    local file sum board image images fields=""
+    for file in before.json corner.json dense.json corner-list.json dense-list.json \
+        corner.tack/board.json corner-control.tack/board.json dense.tack/board.json dense-control.tack/board.json; do
+        [ -f "$fixtures/$file" ] || { fixture_fault="FIXTURES has no $file"; return 1; }
+        sum=$(sha256 "$fixtures/$file") || { fixture_fault="cannot read $fixtures/$file"; return 1; }
+        fields+="$("$jq" -n -c --arg name "$file" --arg sum "$sum" '{($name): $sum}')"
+    done
+    for board in corner corner-control dense dense-control; do
+        [ ! -L "$fixtures/$board.tack" ] && [ ! -L "$fixtures/$board.tack/images" ] ||
+            { fixture_fault="FIXTURES/$board.tack or its images folder is a link"; return 1; }
+        images=$("$jq" -r '[.rounds[].panels[].image] | unique | .[]' "$fixtures/$board.tack/board.json") ||
+            { fixture_fault="cannot read the images FIXTURES/$board.tack/board.json names"; return 1; }
+        while IFS= read -r image; do
+            [ -n "$image" ] || continue
+            [[ "$image" =~ ^images/[0-9a-z]+\.[0-9a-z]{1,8}$ ]] ||
+                { fixture_fault="FIXTURES/$board.tack/board.json names an image outside images/: $image"; return 1; }
+            [ -f "$fixtures/$board.tack/$image" ] && [ ! -L "$fixtures/$board.tack/$image" ] ||
+                { fixture_fault="FIXTURES has no regular file $board.tack/$image"; return 1; }
+            sum=$(sha256 "$fixtures/$board.tack/$image") || { fixture_fault="cannot read $fixtures/$board.tack/$image"; return 1; }
+            fields+="$("$jq" -n -c --arg name "$board.tack/$image" --arg sum "$sum" '{($name): $sum}')"
+        done <<<"$images"
+    done
+    fixture_files_json=$("$jq" -s -c 'add' <<<"$fields")
+}
+
+# Holds the collection's copies in OUTPUT/fixture, the lists the analyzer reads, to the SHA-256 the
+# collection recorded for each file in FIXTURES.
+verify_fixture_copies() {
+    local file sum
+    for file in before.json corner.json dense.json corner-list.json dense-list.json; do
+        sum=$(sha256 "$output/fixture/$file") || preflight_fail "cannot read OUTPUT/fixture/$file"
+        "$jq" -e --arg file "$file" --arg sum "$sum" '.settings.fixtureFiles[$file] == $sum' "$manifest" >/dev/null ||
+            preflight_fail "OUTPUT/fixture/$file differs from the FIXTURES/$file the collection recorded"
+    done
+}
+
+# Everything a restart must find unchanged: sets settings_json. Fails the preflight when this
+# checkout's release products or the fixtures are missing.
+read_settings() {
+    local file commit changes dirty painter os
+    for file in "$app" "$tackbin" "$benchreport" "$analyzer"; do
+        [ -e "$file" ] || preflight_fail "missing $file: build the release products first (docs/REFERENCE.md, Traced bench matrix)"
+    done
+    for file in "$tackbin" "$benchreport" "$analyzer"; do
+        [ -x "$file" ] || preflight_fail "$file is not executable"
+    done
+    expected_exe=$("$realpath" "$app/Contents/MacOS/Tack") || preflight_fail "cannot resolve $app/Contents/MacOS/Tack"
+    [ -x "$expected_exe" ] || preflight_fail "$expected_exe is not executable"
+    read_build
+    commit=$("$git" -C "$root" rev-parse HEAD) || preflight_fail "git cannot read this checkout's commit"
+    changes=$("$git" -C "$root" status --porcelain --untracked-files=no) || preflight_fail "git cannot read this checkout's changes"
+    dirty=false
+    [ -z "$changes" ] || dirty=true
+    painter=$("$git" -C "$root" log -1 --format=%H -- Sources/TackCore/MarkPainter.swift Sources/TackApp/MarkTiles.swift) ||
+        preflight_fail "git cannot read the painter's last commit"
+    read_fixture_files || preflight_fail "$fixture_fault"
+    read_display
+    os=$("$jq" -n -c --arg version "$("$sw_vers" -productVersion)" --arg build "$("$sw_vers" -buildVersion)" \
+        '{version: $version, build: $build}')
+    settings_json=$("$jq" -n -c --arg mode "$mode" --arg fixtures "$fixtures_real" --arg commit "$commit" \
+        --argjson dirty "$dirty" --arg painter "$painter" --arg executable "$expected_exe" \
+        --argjson binaries "$build_json" --argjson fixtureFiles "$fixture_files_json" \
+        --argjson display "$display_json" --argjson os "$os" --arg tmp "$tmp_dir" \
+        '{mode: $mode, fixtures: $fixtures, fixtureFiles: $fixtureFiles,
+          build: {commit: $commit, dirty: $dirty, painterCommit: $painter, executable: $executable, sha256: $binaries},
+          os: $os, display: $display, temporaryFolder: $tmp}')
+}
+
+# The user temporary folder, where a recorder that ignores the TMPDIR it is given leaves its raw trace:
+# sets tmp_dir, or fails the preflight when it cannot be named. bench-marks only reads it.
+resolve_tmp() {
+    local named
+    named=$("$getconf" DARWIN_USER_TEMP_DIR 2>/dev/null) || preflight_fail "getconf names no user temporary folder"
+    [ -n "$named" ] || preflight_fail "getconf names no user temporary folder"
+    named=$("$realpath" "$named") || preflight_fail "cannot resolve the user temporary folder $named"
+    [ -d "$named" ] && [ ! -L "$named" ] || preflight_fail "the user temporary folder $named is not a folder"
+    tmp_dir=$named
+}
+
+# Lists all four boards with tack and holds them to the fixture: the control boards at revision 1
+# without marks, the marked ones at revision 2 exactly as their saved lists, with the batch's mark
+# IDs in order, and every board with the panels of before.json.
+verify_fixtures() {
+    local folder="$attempt_dir/preflight" workload board
+    local rounds_filter='def rounds_by_filename: .rounds | (.[].panels[].image |= (split("/") | last));'
+    "$mkdir" -m 700 "$folder"
+    "$jq" -e '.revision == 1 and (.marks | length) == 0' "$fixtures/before.json" >/dev/null ||
+        preflight_fail "before.json is not a board at revision 1 without marks"
+    for workload in corner dense; do
+        for board in "$workload-control" "$workload"; do
+            [ -d "$fixtures/$board.tack" ] || preflight_fail "FIXTURES has no $board.tack"
+            run_limited "$limit_list" "$folder/$board-list.json" "$folder/stderr.log" "$tackbin" list "$fixtures/$board.tack"
+            [ "$limited_status" = 0 ] || preflight_fail "tack list $board.tack exited $limited_status"
+        done
+        "$jq" -e --slurpfile before "$fixtures/before.json" \
+            "$rounds_filter"'.revision == 1 and (.marks | length) == 0
+             and rounds_by_filename == ($before[0] | rounds_by_filename)' \
+            "$folder/$workload-control-list.json" >/dev/null ||
+            preflight_fail "$workload-control.tack is not the board of before.json at revision 1 without marks"
+        "$jq" -e --slurpfile before "$fixtures/before.json" --slurpfile saved "$fixtures/$workload-list.json" \
+            --slurpfile batch "$fixtures/$workload.json" \
+            "$rounds_filter"'. == $saved[0] and .revision == 2
+             and rounds_by_filename == ($before[0] | rounds_by_filename)
+             and ([.marks[].id] == [$batch[0].ops[].id])' \
+            "$folder/$workload-list.json" >/dev/null ||
+            preflight_fail "$workload.tack does not list as $workload-list.json at revision 2 with the marks of $workload.json in order"
+    done
+}
+
+# Holds the free space to what launch RUN_ID needs at its peak, records the reading in the manifest and
+# refuses the launch when any volume is short or cannot be read: OUTPUT's volume and the user temporary
+# folder's each need neededBytes, one volume counted once, and the Data volume needs the launch's peak
+# over the 8 GiB stop line. The user temporary folder is named again for each launch.
+check_space() {
+    local id=$1 high bundle ktrace exports floor out_free tmp_free data_free out_device tmp_device sharing
+    local needed data_needed value admitted=true refused=""
+    resolve_tmp
+    high=$("$jq" -r '.highWater | "\(.bundleBytes) \(.ktraceBytes) \(.exportBytes)"' "$manifest")
+    read -r high_bundle high_ktrace high_exports <<<"$high"
+    for value in "$high_bundle" "$high_ktrace" "$high_exports"; do
+        [[ $value =~ ^[0-9]{1,15}$ ]] || preflight_fail "$id: the manifest's high-water bytes are not byte counts: $high"
+    done
+    bundle=$(larger "$allowance_bundle" "$high_bundle")
+    ktrace=$(larger "$allowance_ktrace" "$high_ktrace")
+    exports=$(larger "$allowance_exports" "$high_exports")
+    floor=$(larger "$floor_minimum_bytes" "$((3 * high_bundle))")
+    needed=$((bundle + ktrace + exports + margin_bytes + floor))
+    data_needed=$((bundle + ktrace + exports + margin_bytes + stop_line_bytes))
+    out_free=$(available_bytes "$output") || out_free=unavailable
+    tmp_free=$(available_bytes "$tmp_dir") || tmp_free=unavailable
+    data_free=$(available_bytes "$data_volume") || data_free=unavailable
+    out_device=$("$stat" -f %d -- "$output" 2>/dev/null) || out_device=""
+    tmp_device=$("$stat" -f %d -- "$tmp_dir" 2>/dev/null) || tmp_device=""
+    sharing=uncertain
+    if [ -n "$out_device" ] && [ "$out_device" = "$tmp_device" ]; then
+        sharing=shared
+    fi
+    if [ "$out_free" = unavailable ] || [ "$out_free" -lt "$needed" ]; then
+        refused="$id OUTPUT free bytes $out_free below required $needed"
+    elif [ "$tmp_free" = unavailable ] || { [ "$sharing" != shared ] && [ "$tmp_free" -lt "$needed" ]; }; then
+        refused="$id TMPDIR free bytes $tmp_free below required $needed"
+    elif [ "$data_free" = unavailable ] || [ "$data_free" -lt "$data_needed" ]; then
+        refused="$id Data volume free bytes $data_free below required $data_needed, the launch's peak over the 8 GiB stop line"
+    fi
+    [ -z "$refused" ] || admitted=false
+    now
+    preflight_json=$("$jq" -n -c --arg run "$id" --argjson attempt "$attempt_number" --arg utc "$now_utc" \
+        --arg sharing "$sharing" --arg output "$output" --arg outDevice "$out_device" --arg outFree "$out_free" \
+        --arg tmp "$tmp_dir" --arg tmpDevice "$tmp_device" --arg tmpFree "$tmp_free" \
+        --arg data "$data_volume" --arg dataFree "$data_free" --argjson dataNeeded "$data_needed" \
+        --argjson stopLine "$stop_line_bytes" \
+        --argjson bundle "$bundle" --argjson ktrace "$ktrace" --argjson exports "$exports" \
+        --argjson margin "$margin_bytes" --argjson floor "$floor" --argjson needed "$needed" --argjson admitted "$admitted" \
+        'def bytes: if . == "unavailable" then null else tonumber end;
+         {run: $run, attempt: $attempt, utc: $utc, volumes: $sharing,
+          output: {path: $output, device: $outDevice, freeBytes: ($outFree | bytes)},
+          temporaryFolder: {path: $tmp, device: $tmpDevice, freeBytes: ($tmpFree | bytes)},
+          dataVolume: {path: $data, freeBytes: ($dataFree | bytes), neededBytes: $dataNeeded, stopLineBytes: $stopLine},
+          allowances: {bundleBytes: $bundle, ktraceBytes: $ktrace, exportBytes: $exports, marginBytes: $margin, floorBytes: $floor},
+          neededBytes: $needed, admitted: $admitted}')
+    manifest_update '.preflight += [$reading]' --argjson reading "$preflight_json"
+    [ -z "$refused" ] || preflight_fail "$refused"
+}
+
+# Every 5 s of a wait: stops the launch, or the attempt between launches, once the Data volume, OUTPUT's
+# volume or the user temporary folder's holds less than the 8 GiB stop line or its free space cannot be
+# read. While the launch already stops, the reading goes on: a low one is reported once, on the console
+# and as the space.lowWhileStopping fact, and the stop continues, with no second failure.
+watch_space() {
+    local free path label low=""
+    now
+    [ "$now_ns" -ge "$space_watch_ns" ] || return 0
+    space_watch_ns=$((now_ns + 5000000000))
+    for path in "$data_volume" "$output" "$tmp_dir"; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            "$data_volume") label="the Data volume" ;;
+            "$output") label="OUTPUT's volume" ;;
+            *) label="the user temporary folder's volume" ;;
+        esac
+        free=$(available_bytes "$path") || free=unavailable
+        if [ "$free" = unavailable ] || [ "$free" -lt "$stop_line_bytes" ]; then
+            low="$label has $free bytes free, under the 8 GiB stop line"
+            break
+        fi
+    done
+    [ -n "$low" ] || return 0
+    if [ "$failing" = 1 ]; then
+        [ "$space_reported" = 0 ] || return 0
+        space_reported=1
+        echo "bench-marks: while stopping: $low" >&2
+        [ -z "$run_dir" ] || fact_string space.lowWhileStopping "$low"
+        return 0
+    fi
+    [ -z "$run_dir" ] || fail ERROR "$low"
+    failing=1
+    [ -z "$limited_pid" ] || stop_child "$limited_pid" "$limited_name"
+    preflight_fail "$low"
+}
+
+# Reads the Data volume now, whatever the last reading's age, and stops as watch_space does under
+# the 8 GiB stop line: just before the recorder and Tack start.
+space_now() {
+    space_watch_ns=0
+    watch_space
+}
+
+# What every launch needs before its recording starts: no Tack and no other recording running, the
+# display, build and fixtures the collection started with, and, read last, once hashing the fixtures
+# has ended, the space the launch needs.
+check_launch() {
+    local status=0 name
+    process_named Tack || status=$?
+    case "$status" in
+        0) preflight_fail "$1: a Tack process is already running; bench-marks leaves it alone" ;;
+        2) preflight_fail "$1: pgrep could not look for Tack" ;;
+    esac
+    for name in xctrace Instruments; do
+        status=0
+        process_named "$name" || status=$?
+        case "$status" in
+            0) preflight_fail "$1: $name is running, so another recording may be too" ;;
+            2) preflight_fail "$1: pgrep could not look for $name" ;;
+        esac
+    done
+    read_display
+    "$jq" -e --argjson display "$display_json" '.settings.display == $display' "$manifest" >/dev/null ||
+        preflight_fail "$1: the built-in display changed since the collection started"
+    read_build
+    "$jq" -e --argjson binaries "$build_json" '.settings.build.sha256 == $binaries' "$manifest" >/dev/null ||
+        preflight_fail "$1: the release products or this script changed since the collection started"
+    read_fixture_files || preflight_fail "$1: $fixture_fault"
+    "$jq" -e --argjson files "$fixture_files_json" '.settings.fixtureFiles == $files' "$manifest" >/dev/null ||
+        preflight_fail "$1: the fixtures changed since the collection started"
+    verify_fixture_copies
+    check_space "$1"
+}
+
+# Checks xctrace offers the template and instruments the recording uses.
+check_tracing() {
+    local folder="$attempt_dir/preflight" wanted
+    run_limited "$limit_list" "$folder/templates.txt" "$folder/stderr.log" "$xcrun" xctrace list templates
+    [ "$limited_status" = 0 ] || preflight_fail "xctrace list templates exited $limited_status"
+    run_limited "$limit_list" "$folder/instruments.txt" "$folder/stderr.log" "$xcrun" xctrace list instruments
+    [ "$limited_status" = 0 ] || preflight_fail "xctrace list instruments exited $limited_status"
+    for wanted in "templates.txt|Metal System Trace" "instruments.txt|Points of Interest" "instruments.txt|Activity Monitor"; do
+        lists_line "$folder/${wanted%%|*}" "${wanted#*|}" ||
+            preflight_fail "xctrace lists no ${wanted%%.*} entry named ${wanted#*|}"
+    done
+}
+
+# Whether FILE has a line that is TEXT, apart from spaces around it.
+lists_line() {
+    local line
+    while IFS= read -r line; do
+        line=${line#"${line%%[! ]*}"}
+        line=${line%"${line##*[! ]}"}
+        [ "$line" != "$2" ] || return 0
+    done <"$1"
+    return 1
+}
+
+# Ends this invocation before or between launches when a preflight check fails: prints the cause,
+# records it as the attempt's PREFLIGHT row and exits 2. Unscheduled launches stay NOT_RUN.
+preflight_fail() {
+    echo "ERROR PREFLIGHT: $1" >&2
+    manifest_update '.attempts[-1].preflightError = $cause' --arg cause "$1"
+    end_attempt 2
+}
+
+# Stops the collection at the launch in progress with STATUS, INVALID or ERROR, and CAUSE: finalizes
+# only what this launch owns, keeps its evidence, records its row and ends the attempt.
+fail() {
+    local status=$1 cause=$2 code=${3-1}
+    if [ "$failing" = 1 ]; then
+        echo "bench-marks: while stopping: $cause" >&2
+        return 0
+    fi
+    trap '' INT TERM HUP
+    failing=1
+    # Every step below runs even when one of them fails, each failure printing its own error: a failed
+    # write must not cost the launch its finalization, its row or the table. Nothing returns from here.
+    set +e
+    echo "ERROR $run_id: $cause" >&2
+    finalize_owned
+    close_open_phases failed
+    measure_partials
+    record_result "$status" "$cause"
+    end_attempt "$code"
+}
+
+# Releases the notification listener with the notification it waits for, and stops it with
+# stop_child when it still waits 5 s later.
+stop_listener() {
+    if [ -n "$listener_pid" ] && child_running "$listener_pid"; then
+        "$notifyutil" -p "$key" >/dev/null 2>&1 || true
+        wait_child "$listener_pid" 5 || stop_child "$listener_pid" notifyutil
+    fi
+    listener_pid=""
+}
+
+# Sends the recorder its one SIGINT, which makes it save and exit, and opens the recorderStop phase,
+# whose deadline counts from here. Returns signal_child's status when the signal did not reach it.
+interrupt_recorder() {
+    local status=0
+    hold_signals
+    signal_child INT "$recorder_pid" || status=$?
+    if [ "$status" = 0 ]; then
+        recorder_interrupted=1
+        event recorderInterrupted
+        phase_open recorderStop "$limit_recorder_stop" ERROR
+    fi
+    release_signals
+    return "$status"
+}
+
+# Leaves nothing of this launch running but what it may not stop: releases the notification
+# listener, stops a report or export past its limit, and lets the recorder save its trace within the
+# one recorderStop deadline. Signals go only to this script's own children; Tack is never signalled
+# to quit. A Tack this launch dispatched and never identified may still run: it is reported, and the
+# next launch's check_launch refuses to start while a Tack process runs.
+finalize_owned() {
+    local status
+    stop_listener
+    [ -z "$limited_pid" ] || stop_child "$limited_pid" "$limited_name"
+    limited_pid=""
+    if [ -n "$recorder_pid" ] && child_running "$recorder_pid"; then
+        if [ "$recorder_interrupted" = 0 ]; then
+            status=0
+            interrupt_recorder || status=$?
+            [ "$status" = 0 ] || echo "bench-marks: $(unsent_reason "$status" recorder "$recorder_pid" INT)" >&2
+        fi
+        if phase_find recorderStop; then
+            phase_deadline recorderStop
+            if wait_until "$recorder_pid" "$deadline_ns"; then
+                event recorderExited "$child_status"
+                phase_close recorderStop "exit $child_status"
+            else
+                echo "bench-marks: the recorder $recorder_pid did not save within $limit_recorder_stop s of its SIGINT and still runs" >&2
+                fact recorder.leftRunning true
+                record_left_running "$recorder_pid" recorder
+            fi
+        else
+            fact recorder.leftRunning true
+            record_left_running "$recorder_pid" recorder
+        fi
+    fi
+    if [ -n "$tack_pid" ]; then
+        read_tack_state
+        if [ "$tack_state" = alive ]; then
+            echo "bench-marks: Tack $tack_pid still runs; bench-marks never signals it to quit" >&2
+            fact tack.leftRunning true
+        fi
+    elif [ "$tack_dispatched" = 1 ]; then
+        fact_string tack.identity "unresolved: the launch dispatched Tack and never identified its process"
+        status=0
+        process_named Tack || status=$?
+        case "$status" in
+            0)
+                echo "bench-marks: a Tack process runs, and this launch never identified it as the Tack it dispatched; bench-marks never signals it" >&2
+                fact tack.possiblyLeftRunning true
+                ;;
+            2)
+                echo "bench-marks: pgrep could not look for the Tack this launch dispatched, which may still run" >&2
+                fact tack.possiblyLeftRunning true
+                ;;
+        esac
+    fi
+}
+
+# Records what a stopped launch left, raising the collection's high-water bytes, and names what
+# was kept for diagnosis.
+# A size that could not be measured is recorded as null and left out of the high-water bytes.
+measure_partials() {
+    local trace=0 exports=0 file raw=0 bytes exports_known=1
+    if [ -e "$run_dir/capture.trace" ]; then
+        if trace=$(tree_bytes "$run_dir/capture.trace"); then
+            fact files.traceBytes "$trace"
+            echo "bench-marks: kept for diagnosis: $run_dir/capture.trace, $trace bytes" >&2
+        else
+            trace=0
+            fact files.traceBytes null
+            echo "bench-marks: kept for diagnosis: $run_dir/capture.trace, size unknown" >&2
+        fi
+    fi
+    for file in toc refresh time-info signposts footprint; do
+        if [ -f "$run_dir/$file.xml" ]; then
+            if bytes=$(tree_bytes "$run_dir/$file.xml"); then
+                exports=$((exports + bytes))
+            else
+                exports_known=0
+            fi
+        fi
+    done
+    if [ "$exports_known" = 1 ]; then
+        fact files.exportBytes "$exports"
+    else
+        fact files.exportBytes null
+    fi
+    if [ -n "$ktrace_path" ]; then
+        # The claim recorded the raw trace's own bytes and raised the high water by them; the folder's
+        # other entries are in ktrace.otherEntries.
+        echo "bench-marks: kept for diagnosis: $run_dir/tmp, with the raw trace $ktrace_path" >&2
+    elif [ -d "$run_dir/tmp" ] && [ ! -L "$run_dir/tmp" ]; then
+        if raw=$(tree_bytes "$run_dir/tmp"); then
+            fact files.ktraceBytes "$raw"
+            echo "bench-marks: kept for diagnosis: $run_dir/tmp, $raw bytes" >&2
+        else
+            raw=0
+            fact files.ktraceBytes null
+            echo "bench-marks: kept for diagnosis: $run_dir/tmp, size unknown" >&2
+        fi
+    fi
+    # A launch that stopped before it claimed its raw trace counts what appeared in the user temporary
+    # folder, and reserves those bytes too: the recorder may have written its raw trace there.
+    if [ -z "$ktrace_path" ] && [ -n "$ktrace_before_idents" ]; then
+        if count_outside_ktraces; then
+            raise_high_water 0 "$outside_bytes" 0
+        else
+            fact ktrace.outsideOutput null
+        fi
+    fi
+    raise_high_water "$trace" "$raw" "$exports"
+}
+
+raise_high_water() {
+    manifest_update '.highWater.bundleBytes = ([.highWater.bundleBytes, $bundle] | max)
+        | .highWater.ktraceBytes = ([.highWater.ktraceBytes, $ktrace] | max)
+        | .highWater.exportBytes = ([.highWater.exportBytes, $exports] | max)' \
+        --argjson bundle "$1" --argjson ktrace "$2" --argjson exports "$3"
+}
+
+# Writes result.json from the launch's facts, phases, events and analysis, and its row, with STATUS
+# and CAUSE, into the manifest, after recording what the launch keeps of its recording.
+record_result() {
+    local status=$1 cause=$2 analysis=/dev/null published=true object=0
+    if ! record_retention; then
+        [ "$failing" = 1 ] || fail ERROR "cannot record what $run_id keeps of its recording"
+        echo "bench-marks: could not record what $run_id keeps of its recording; it stays in $run_dir" >&2
+    fi
+    fact_string status "$status"
+    fact_string cause "$cause"
+    # An analysis.json that jq runs out of time on ends the launch ERROR, so no row stands without it.
+    if [ -s "$run_dir/analysis.json" ]; then
+        "$jq" -e 'type == "object"' "$run_dir/analysis.json" >/dev/null 2>&1 || object=$?
+        if [ "$object" = 124 ] && [ "$failing" != 1 ]; then
+            fail ERROR "jq ran out of time reading $run_dir/analysis.json"
+        fi
+        [ "$object" != 0 ] || analysis="$run_dir/analysis.json"
+    fi
+    # A launch that stops while it is written keeps its row, marked unpublished.
+    if ! write_file "$run_dir/result.json" "$jq" -n --slurpfile facts "$run_dir/facts.jsonl" --slurpfile phases "$run_dir/phases.jsonl" \
+        --slurpfile events "$run_dir/events.jsonl" --slurpfile analysis "$analysis" \
+        'reduce $facts[] as $fact ({}; setpath($fact.key | split("."); $fact.value))
+         + {phases: $phases, events: $events, analysis: ($analysis[0] // null)}'; then
+        [ "$failing" = 1 ] || fail ERROR "cannot write $run_dir/result.json"
+        echo "bench-marks: could not write $run_dir/result.json; manifest.json records $run_id as unpublished" >&2
+        published=false
+    fi
+    # A restart reruns a launch whose earlier MISS stands: the write of this launch's row moves it to
+    # priorMisses, so no failed read can drop it, and the exit counts it.
+    if "$jq" -e --arg id "$run_id" '.rows[$id].status == "MISS"' "$manifest" >/dev/null; then
+        echo "bench-marks: $run_id was MISS in attempt $("$jq" -r --arg id "$run_id" '.rows[$id].attempt' "$manifest"); manifest.json keeps it under priorMisses" >&2
+    fi
+    manifest_update '(if .rows[$id].status == "MISS" then .priorMisses += [.rows[$id]] else . end)
+        | .rows[$id] = ({run: $id, attempt: $attempt, pid: $pid, policy: $policy, status: $status,
+                        cause: (if $cause == "" then null else $cause end), published: $published}
+            + (($analysis[0] // {}) | {late, lost, holes, peakBytes, budgetBytes, worstRecoveryMs, coarseUsed, tileGeometry}))
+        | .clock[$id] = ($analysis[0].alignment // null)
+        | .attempts[-1].runs += [$id]' \
+        --arg id "$run_id" --argjson attempt "$attempt_number" --arg policy "$policy" --arg status "$status" \
+        --arg cause "$cause" --argjson pid "${tack_pid:-null}" --argjson published "$published" --slurpfile analysis "$analysis"
+}
+
+# The table: one row per scheduled launch, its latest attempt's or NOT_RUN, and a PREFLIGHT row
+# when this attempt stopped on a preflight check.
+table_filter='def cells: map(if . == null then "-" else tostring end) | @tsv;
+    (["run", "attempt", "pid", "policy", "late", "lost", "holes", "peakBytes", "budgetBytes",
+      "worstRecoveryMs", "coarseUsed", "status", "cause"] | @tsv),
+    (.rows as $rows | .schedule[] | ($rows[.id] // {run: .id, policy: .policy, status: "NOT_RUN"})
+        | [.run, .attempt, .pid, .policy, .late, .lost, .holes, .peakBytes, .budgetBytes,
+           .worstRecoveryMs, .coarseUsed, .status, .cause] | cells),
+    (.attempts[-1] | select(.preflightError != null)
+        | ["PREFLIGHT", .number, null, null, null, null, null, null, null, null, null, "ERROR", .preflightError] | cells)'
+
+# Ends the attempt with CODE: marks the manifest stopped, writes the table to OUTPUT/summary.tsv and
+# a copy in the attempt's folder, prints it and exits.
+# A collection whose record or table could not be written has not passed: exit 0 or 3 becomes 1.
+end_attempt() {
+    local code=$1
+    trap '' INT TERM HUP
+    if ! write_attempt_end "$code"; then
+        case "$code" in
+            0 | 3) code=1 ;;
+        esac
+    fi
+    finished=1
+    exit "$code"
+}
+
+# Marks the attempt ended in the manifest and writes and prints the table. When summary.tsv cannot be
+# written, the table goes to the console from manifest.json. Returns 1 when any of it failed.
+write_attempt_end() {
+    local code=$1 status=0
+    now
+    manifest_update '.state = "stopped" | .attempts[-1].endedUtc = $utc | .attempts[-1].exit = $code' \
+        --arg utc "$now_utc" --argjson code "$code" || status=1
+    if ! write_file "$output/summary.tsv" "$jq" -r "$table_filter" "$manifest"; then
+        echo "bench-marks: could not write summary.tsv; the table from manifest.json follows" >&2
+        "$jq" -r "$table_filter" "$manifest" || echo "bench-marks: cannot print the table from manifest.json" >&2
+        return 1
+    fi
+    "$cp" "$output/summary.tsv" "$attempt_dir/summary.tsv" || status=1
+    printf '%s\n' "$(<"$output/summary.tsv")"
+    return "$status"
+}
+
+# Reserves this attempt's folder: the first attempt-NNN past the manifest's highest attempt number
+# that mkdir makes anew, in reserved_attempt and attempt_dir. A folder an earlier attempt made and
+# never registered stays as it is, and its number goes unused.
+reserve_attempt() {
+    local number
+    number=$("$jq" '[.attempts[].number] | max // 0' "$manifest") ||
+        refuse_collection "cannot read the attempts of manifest.json"
+    while :; do
+        number=$((number + 1))
+        [ "$number" -le 999 ] || refuse_collection "OUTPUT has no free attempt number below 1000"
+        attempt_dir=$(printf '%s/attempt-%03d' "$output" "$number")
+        if [ -e "$attempt_dir" ] || [ -L "$attempt_dir" ]; then
+            echo "bench-marks: manifest.json lists no attempt for $attempt_dir; bench-marks leaves it and takes the next number" >&2
+            continue
+        fi
+        "$mkdir" -m 700 "$attempt_dir" || refuse_collection "cannot create $attempt_dir"
+        reserved_attempt=$number
+        return 0
+    done
+}
+
+# The .ktrace entries directly in the user temporary folder, hidden ones included: sets ktrace_lines to
+# one line each, DEVICE:INODE BYTES MODIFIED, the last in seconds. Returns 1 when the folder or an entry
+# cannot be read. Read only: bench-marks never removes a file there.
+user_ktraces() {
+    local entry line
+    ktrace_lines=""
+    [ -d "$tmp_dir" ] && [ -r "$tmp_dir" ] && [ -x "$tmp_dir" ] || return 1
+    for entry in "$tmp_dir"/*.ktrace "$tmp_dir"/.*.ktrace; do
+        if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+            continue
+        fi
+        line=$("$stat" -f '%d:%i %z %m' -- "$entry") || return 1
+        ktrace_lines+="$line"$'\n'
+    done
+}
+
+# Starts the recorder and waits for it to say tracing started. The recorder gets the run's own tmp
+# folder as TMPDIR, for its raw trace; the user temporary folder's .ktrace entries and the window's
+# wall-clock start are read first.
+start_recording() {
+    local ident size count=0 status
+    now
+    key="com.hexul.tack.bench-marks.$attempt_number.$run_id.$now_ns"
+    user_ktraces || fail ERROR "cannot read the .ktrace entries in the user temporary folder"
+    ktrace_before_idents=$'\n'
+    while IFS=' ' read -r ident size _; do
+        [ -n "$ident" ] || continue
+        ktrace_before_idents+="$ident"$'\n'
+        count=$((count + 1))
+    done <<<"$ktrace_lines"
+    fact ktrace.userEntriesBefore "$count"
+    "$mkdir" -m 700 -- "$run_dir/tmp" || fail ERROR "cannot make $run_dir/tmp for the recorder"
+    phase_open notification "$limit_notification" ERROR
+    hold_signals
+    "$notifyutil_path" -1 "$key" >>"$run_dir/stderr.log" 2>&1 &
+    listener_pid=$!
+    release_signals
+    "$sleep" 0.2
+    child_running "$listener_pid" || fail ERROR "notifyutil stopped before the recorder started"
+    wall_stamp "$run_dir/.window-start"
+    window_start_ns=$wall_ns
+    now
+    window_start_mono=$now_ns
+    space_now
+    # perl starts the recorder in a process group of its own with SIGINT at its default, which a
+    # background child of this script would otherwise ignore: a terminal's interrupt then reaches only
+    # this script, and the recorder gets exactly the one SIGINT that interrupt_recorder sends.
+    hold_signals
+    TMPDIR="$run_dir/tmp/" "$perl" -e 'setpgrp(0, 0) or die "setpgrp: $!\n"; $SIG{INT} = "DEFAULT";
+        exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' \
+        "$xcrun" xctrace record --template 'Metal System Trace' --instrument 'Points of Interest' \
+        --instrument 'Activity Monitor' --all-processes --notify-tracing-started "$key" --no-prompt \
+        --output "$run_dir/capture.trace" >>"$run_dir/record.log" 2>&1 &
+    recorder_pid=$!
+    release_signals
+    event recorderStarted
+    phase_deadline notification
+    while child_running "$listener_pid" "$deadline_ns"; do
+        child_running "$recorder_pid" "$deadline_ns" || fail ERROR "the recorder exited before tracing started (record.log)"
+        watch_space
+        now
+        [ "$now_ns" -le "$deadline_ns" ] || phase_timeout notification
+        "$sleep" 0.1
+    done
+    status=0
+    wait "$listener_pid" || status=$?
+    listener_pid=""
+    [ "$status" = 0 ] || fail ERROR "notifyutil exited $status before tracing started"
+    child_running "$recorder_pid" "$deadline_ns" || fail ERROR "the recorder exited as tracing started (record.log)"
+    event notified
+    phase_close notification ok
+}
+
+# The reason line of the run's .failed marker, after its process ID.
+failed_reason() {
+    local reason=""
+    { read -r _ && read -r reason; } <"$log.failed" || true
+    echo "$reason"
+}
+
+# Opens the board in bench mode with the helper and waits for the markers this launch needs, all
+# naming one process. Sets marker_pid.
+open_board() {
+    local marker required missing arrived="" receipt_app receipt_board pid
+    for marker in "$log" "$log".*; do
+        [ ! -e "$marker" ] || fail INVALID "$marker existed before the launch"
+    done
+    case "$base" in
+        b) required="shown-1" ;;
+        c) required="ready-1" ;;
+    esac
+    [ "$policy" = control ] || required+=" overlay-ready-1"
+    launch_start_s=$("$date" +%s)
+    phase_open markers "$limit_markers" INVALID
+    space_now
+    event helperDispatched
+    tack_dispatched=1
+    export TACK_BENCH="$scenario" TACK_BENCH_LOG="$log"
+    run_limited "$limit_markers" "$run_dir/open.json" "$run_dir/stderr.log" "$tackbin" open "$board"
+    unset TACK_BENCH TACK_BENCH_LOG
+    [ "$limited_status" = 0 ] || fail INVALID "tack open exited $limited_status"
+    event helperReturned
+    receipt_app=$("$jq" -r '.app | strings' "$run_dir/open.json" 2>/dev/null) || receipt_app=""
+    receipt_board=$("$jq" -r '.board | strings' "$run_dir/open.json" 2>/dev/null) || receipt_board=""
+    [ -n "$receipt_app" ] && [ "$("$realpath" "$receipt_app" 2>/dev/null)" = "$("$realpath" "$app")" ] ||
+        fail INVALID "tack open opened $receipt_app, not $app"
+    [ -n "$receipt_board" ] && [ "$("$realpath" "$receipt_board" 2>/dev/null)" = "$("$realpath" "$board")" ] ||
+        fail INVALID "tack open opened $receipt_board, not $board"
+    phase_deadline markers
+    while :; do
+        [ ! -e "$log.failed" ] || fail INVALID "bench failed: $(failed_reason)"
+        child_running "$recorder_pid" "$deadline_ns" || fail ERROR "the recorder exited while Tack started (record.log)"
+        missing=""
+        for marker in $required; do
+            if [ ! -e "$log.$marker" ]; then
+                missing+=" $marker"
+            elif [[ " $arrived " != *" $marker "* ]]; then
+                arrived+=" $marker"
+                event markerArrived "$marker"
+            fi
+        done
+        [ -n "$missing" ] || break
+        watch_space
+        now
+        if [ "$now_ns" -gt "$deadline_ns" ]; then
+            fact_string markers.missing "${missing# }"
+            phase_timeout markers
+        fi
+        "$sleep" 0.1
+    done
+    seen_s=$("$date" +%s)
+    event markersSeen "$required"
+    marker_pid=""
+    for marker in $required; do
+        if [ "$marker" = overlay-ready-1 ]; then
+            "$perl" -e 'local $/; my $text = <STDIN>; exit($text =~ /\A[0-9]+\n2\n\z/ ? 0 : 1)' <"$log.$marker" ||
+                fail INVALID "frames.json.$marker is not a process ID and revision 2"
+        else
+            "$perl" -e 'local $/; my $text = <STDIN>; exit($text =~ /\A[0-9]+\n\z/ ? 0 : 1)' <"$log.$marker" ||
+                fail INVALID "frames.json.$marker is not one process ID"
+        fi
+        read -r pid <"$log.$marker"
+        [ "$((10#$pid))" -gt 1 ] || fail INVALID "frames.json.$marker names PID $pid"
+        [ -z "$marker_pid" ] || [ "$marker_pid" = "$((10#$pid))" ] ||
+            fail INVALID "frames.json.$marker names PID $pid, another marker $marker_pid"
+        marker_pid=$((10#$pid))
+    done
+    phase_close markers ok
+}
+
+# Holds the markers' process to this launch: one Tack process, started in the launch's window, running
+# this checkout's release executable.
+identify_tack() {
+    local pids
+    # Until it proves to be this launch's Tack, the process's details stay out of every cause; the
+    # reason it does not is a fact of the launch.
+    if ! read_identity "$marker_pid"; then
+        fact_string identity.refused "no process has the PID the markers name"
+        fail INVALID "unexpected Tack identity $marker_pid"
+    fi
+    if [ "$id_comm" != "$expected_exe" ]; then
+        fact_string identity.refused "the process does not run this checkout's Tack"
+        fail INVALID "unexpected Tack identity $marker_pid"
+    fi
+    if [ "$id_start" -lt "$launch_start_s" ] || [ "$id_start" -gt "$seen_s" ]; then
+        fact_string identity.refused "the process started outside this launch"
+        fail INVALID "unexpected Tack identity $marker_pid"
+    fi
+    pids=$("$pgrep" -x Tack) || fail INVALID "pgrep finds no Tack process"
+    [ "$pids" = "$marker_pid" ] || fail INVALID "more than one Tack process runs"
+    tack_pid=$marker_pid
+    tack_lstart=$id_lstart
+    tack_comm=$id_comm
+    fact tack.pid "$tack_pid"
+    fact_string tack.started "$tack_lstart"
+    fact_string tack.executable "$tack_comm"
+}
+
+# Starts window 1's path over a start handshake bound to this launch. Tack offers none, and a signal
+# sent to a process ID can reach another process that took the ID, so this refuses: no path starts.
+start_path() {
+    fail ERROR "no bound start: Tack offers no start handshake, and bench-marks signals no process by its ID alone"
+}
+
+# Starts the path with start_path, waits for the log, and reads the process's peak footprint once.
+play_path() {
+    local status
+    read_tack_state
+    case "$tack_state" in
+        gone) fail INVALID "Tack exited before publication" ;;
+        changed) fail INVALID "unexpected Tack identity $tack_pid" ;;
+    esac
+    phase_open publication "$limit_publication" INVALID
+    start_path
+    event usr1
+    phase_deadline publication
+    while [ ! -e "$log" ]; do
+        [ ! -e "$log.failed" ] || fail INVALID "bench failed: $(failed_reason)"
+        read_tack_state
+        case "$tack_state" in
+            gone) fail INVALID "Tack exited before publication" ;;
+            changed) fail INVALID "unexpected Tack identity $tack_pid" ;;
+        esac
+        child_running "$recorder_pid" "$deadline_ns" || fail ERROR "the recorder exited during the path (record.log)"
+        watch_space
+        now
+        [ "$now_ns" -le "$deadline_ns" ] || phase_timeout publication
+        "$sleep" 0.1
+    done
+    event published
+    phase_close publication ok
+    phase_open appExit "$limit_app_exit" INVALID
+    [ ! -e "$log.failed" ] || event failedMarker "$(failed_reason)"
+    read_tack_state
+    case "$tack_state" in
+        changed) fail INVALID "unexpected Tack identity $tack_pid" ;;
+        gone)
+            event peakUnread "Tack exited before its peak could be read"
+            fact footprint.exitStatus null
+            : >"$run_dir/footprint-peak.txt"
+            return 0
+            ;;
+    esac
+    phase_open peakRead "$limit_peak" ERROR
+    event footprintStarted
+    run_limited "$limit_peak" "$run_dir/footprint-peak.txt" "$run_dir/stderr.log" \
+        "$footprint" --noCategories -f bytes --pid "$tack_pid"
+    status=$limited_status
+    event footprintEnded "$status"
+    phase_close peakRead "exit $status"
+    if [ "$status" = timeout ]; then
+        fact footprint.exitStatus null
+    else
+        fact footprint.exitStatus "$status"
+    fi
+    read_tack_state
+    [ "$tack_state" != changed ] || fail INVALID "unexpected Tack identity $tack_pid"
+}
+
+# Stops the recorder with one SIGINT and waits for it to save while Tack quits by itself.
+stop_recording() {
+    local status=0 recorder_done=0 app_done=0 drift
+    interrupt_recorder || status=$?
+    if [ "$status" = 1 ] && ! child_running "$recorder_pid"; then
+        fail ERROR "the recorder exited before bench-marks stopped it (record.log)"
+    fi
+    [ "$status" = 0 ] || fail ERROR "$(unsent_reason "$status" recorder "$recorder_pid" INT), so bench-marks did not stop it"
+    while [ "$recorder_done" = 0 ] || [ "$app_done" = 0 ]; do
+        if [ "$app_done" = 0 ]; then
+            read_tack_state
+            case "$tack_state" in
+                gone)
+                    app_done=1
+                    event appExited
+                    phase_close appExit ok
+                    ;;
+                changed) fail INVALID "unexpected Tack identity $tack_pid" ;;
+                alive)
+                    phase_deadline appExit
+                    now
+                    [ "$now_ns" -le "$deadline_ns" ] || phase_timeout appExit
+                    ;;
+            esac
+        fi
+        if [ "$recorder_done" = 0 ]; then
+            phase_deadline recorderStop
+            if child_running "$recorder_pid" "$deadline_ns"; then
+                now
+                [ "$now_ns" -le "$deadline_ns" ] || phase_timeout recorderStop
+            else
+                status=0
+                wait "$recorder_pid" || status=$?
+                wall_stamp "$run_dir/.window-end"
+                window_end_ns=$wall_ns
+                now
+                window_end_mono=$now_ns
+                recorder_done=1
+                recorder_pid=""
+                event recorderExited "$status"
+                phase_close recorderStop "exit $status"
+                [ "$status" = 0 ] || fail ERROR "the recorder exited $status while saving (record.log)"
+            fi
+        fi
+        if [ "$recorder_done" = 0 ] || [ "$app_done" = 0 ]; then
+            watch_space
+            "$sleep" 0.1
+        fi
+    done
+    fact window "$("$jq" -n -c --argjson startNs "$window_start_ns" --argjson endNs "$window_end_ns" \
+        --argjson monotonicStartNs "$window_start_mono" --argjson monotonicEndNs "$window_end_mono" \
+        '{startNs: $startNs, endNs: $endNs, monotonicStartNs: $monotonicStartNs, monotonicEndNs: $monotonicEndNs}')"
+    drift=$(((window_end_ns - window_start_ns) - (window_end_mono - window_start_mono)))
+    [ "${drift#-}" -le "$clock_drift_limit_ns" ] && [ "$window_end_ns" -ge "$window_start_ns" ] ||
+        fail ERROR "the wall clock moved $drift ns against the monotonic clock during the recording, so the raw trace cannot be told apart by its times"
+    [ -d "$run_dir/capture.trace" ] && [ ! -L "$run_dir/capture.trace" ] ||
+        fail ERROR "the recorder exited 0 but saved no capture.trace folder"
+    trace_bytes=$(tree_bytes "$run_dir/capture.trace") || fail ERROR "cannot measure capture.trace"
+    fact files.traceBytes "$trace_bytes"
+    raise_high_water "$trace_bytes" 0 0
+}
+
+# Counts the .ktrace files that appeared in the user temporary folder since the recording started and
+# records them as ktrace.outsideOutput, with the time of the reading and how many of them changed in the
+# 5 s before it, which a writer may still be growing, and sets outside_count and outside_bytes. It never
+# touches, claims or attributes one of them, and raises no high water: only a launch stopped without a
+# claim reserves their bytes. Returns 1 when the folder cannot be read; callers then record the count
+# as null, unknown, never as 0.
+count_outside_ktraces() {
+    local ident size modified now_s changing=0
+    outside_count=0 outside_bytes=0
+    user_ktraces || return 1
+    now
+    now_s=$("$date" +%s)
+    while IFS=' ' read -r ident size modified; do
+        [ -n "$ident" ] || continue
+        ! listed "$ident" "$ktrace_before_idents" || continue
+        outside_count=$((outside_count + 1))
+        outside_bytes=$((outside_bytes + size))
+        [ "$modified" -lt "$((now_s - 5))" ] || changing=$((changing + 1))
+    done <<<"$ktrace_lines"
+    fact ktrace.outsideOutput "$("$jq" -n -c --argjson count "$outside_count" --argjson bytes "$outside_bytes" \
+        --arg utc "$now_utc" --argjson changing "$changing" \
+        '{newInUserTemporaryFolder: $count, bytes: $bytes, readUtc: $utc, changedInLast5s: $changing}')" ||
+        echo "bench-marks: could not record ktrace.outsideOutput: $outside_count .ktrace files of $outside_bytes bytes" >&2
+}
+
+# Finds the raw trace this recording left in the run's tmp folder, which only the recorder was given:
+# the one entry there named *.ktrace, a regular file with one link, owned by this user, born and last
+# modified inside the recording's window. Other entries there are counted and kept. None there, or two
+# or more, stop the collection and keep every file; with none, the .ktrace files that appeared in the
+# user temporary folder during the recording are counted, never removed.
+claim_ktrace() {
+    local entries entry traces=() other=0 other_bytes=0 ident type links owner birth modified size path line me
+    shopt -s dotglob nullglob
+    entries=("$run_dir/tmp"/*)
+    shopt -u dotglob nullglob
+    if [ "${#entries[@]}" -gt 0 ]; then
+        for entry in "${entries[@]}"; do
+            case "${entry##*/}" in
+                *.ktrace) traces+=("$entry") ;;
+                *)
+                    other=$((other + 1))
+                    size=$(tree_bytes "$entry") || fail ERROR "cannot measure an entry in $run_dir/tmp; all kept"
+                    other_bytes=$((other_bytes + size))
+                    ;;
+            esac
+        done
+    fi
+    if [ "$other" != 0 ]; then
+        fact ktrace.otherEntries "$("$jq" -n -c --argjson count "$other" --argjson bytes "$other_bytes" \
+            '{count: $count, bytes: $bytes}')"
+    fi
+    if [ "${#traces[@]}" = 0 ]; then
+        ktrace_path=""
+        count_outside_ktraces || fail ERROR "cannot read the .ktrace entries in the user temporary folder"
+        fail ERROR "the recorder left no raw trace in $run_dir/tmp; $outside_count .ktrace files of $outside_bytes bytes appeared in the user temporary folder during the recording; all kept"
+    fi
+    [ "${#traces[@]}" = 1 ] ||
+        fail ERROR "${#traces[@]} .ktrace entries appeared in $run_dir/tmp during the recording, so which is the raw trace is unknown; all kept"
+    path=${traces[0]}
+    line=$("$stat" -f '%d:%i|%HT|%l|%u|%FB|%Fm|%z' -- "$path") || fail ERROR "cannot read the raw trace in $run_dir/tmp; kept"
+    IFS='|' read -r ident type links owner birth modified size <<<"$line"
+    me=$("$id" -u)
+    [ "$type" = "Regular File" ] || fail ERROR "the entry in $run_dir/tmp is a $type; kept"
+    [ "$links" = 1 ] || fail ERROR "the raw trace in $run_dir/tmp has $links links; kept"
+    [ "$owner" = "$me" ] || fail ERROR "the raw trace in $run_dir/tmp belongs to user $owner, not $me; kept"
+    stamp_to_ns "$birth" || fail ERROR "stat gave $birth as the birth time of the raw trace; kept"
+    [ "$stamp" -ge "$window_start_ns" ] && [ "$stamp" -le "$window_end_ns" ] ||
+        fail ERROR "the raw trace in $run_dir/tmp was created at $birth, outside the recording; kept"
+    stamp_to_ns "$modified" || fail ERROR "stat gave $modified as the modification time of the raw trace; kept"
+    [ "$stamp" -ge "$window_start_ns" ] && [ "$stamp" -le "$window_end_ns" ] ||
+        fail ERROR "the raw trace in $run_dir/tmp was last modified at $modified, outside the recording; kept"
+    # A claimed raw trace does not show that nothing else grew: the new .ktrace files in the user
+    # temporary folder are counted on this path too.
+    count_outside_ktraces || fact ktrace.outsideOutput null
+    fact ktrace.claimed "$("$jq" -n -c --arg path "$path" --arg identity "$ident" --arg birth "$birth" \
+        --arg modified "$modified" --argjson bytes "$size" \
+        '{path: $path, identity: $identity, birth: $birth, modified: $modified, bytes: $bytes}')"
+    fact files.ktraceBytes "$size"
+    raise_high_water 0 "$size" 0
+    # The claim holds once the high water holds its bytes; a launch stopped before then reserves the
+    # whole folder and the outside files.
+    ktrace_path=$path
+}
+
+# Exports the table of contents and checks it lists run 1 with the four tables the analysis reads.
+export_toc() {
+    local count schema
+    phase_open exportToc "$limit_export" ERROR
+    run_limited "$limit_export" "$run_dir/stderr.log" "$run_dir/stderr.log" \
+        "$xcrun" xctrace export --input "$run_dir/capture.trace" --toc --output "$run_dir/toc.xml"
+    [ "$limited_status" = 0 ] || fail ERROR "xctrace export --toc exited $limited_status"
+    phase_deadline exportToc
+    toc_count 'count(/trace-toc/run[@number="1"])'
+    [ "$count" = 1 ] || fail ERROR "toc.xml lists $count runs numbered 1"
+    for schema in display-vsyncs-interval time-info activity-monitor-process-live os-signpost; do
+        toc_count "count(/trace-toc/run[@number=\"1\"]/data/table[@schema=\"$schema\"])"
+        [[ $count =~ ^[1-9][0-9]*$ ]] || fail ERROR "run 1 in toc.xml has no $schema table"
+    done
+    phase_close exportToc ok
+}
+
+# Sets count to the number XPATH gives over toc.xml, read by the exportToc deadline in deadline_ns: a
+# read that runs past it is the phase's timeout, and one that fails is unreadable XML.
+toc_count() {
+    local status=0
+    count=$(run_until "$deadline_ns" "$xmllint_path" --nonet --xpath "$1" "$run_dir/toc.xml" 2>>"$run_dir/stderr.log") ||
+        status=$?
+    [ "$status" != 124 ] || phase_timeout exportToc
+    [ "$status" = 0 ] || fail ERROR "toc.xml is not readable XML"
+}
+
+# Exports run 1's tables of SCHEMA to FILE and checks the export is a complete XML document.
+# bench-marks-report reads its structure: each node's schema, columns, rows and references.
+export_table() {
+    local phase=$1 schema=$2 file=$3
+    phase_open "$phase" "$limit_export" ERROR
+    run_limited "$limit_export" "$run_dir/stderr.log" "$run_dir/stderr.log" \
+        "$xcrun" xctrace export --input "$run_dir/capture.trace" \
+        --xpath "/trace-toc/run[@number=\"1\"]/data/table[@schema=\"$schema\"]" --output "$run_dir/$file"
+    [ "$limited_status" = 0 ] || fail ERROR "xctrace export of $schema exited $limited_status"
+    [ -f "$run_dir/$file" ] && [ ! -L "$run_dir/$file" ] && [ -s "$run_dir/$file" ] ||
+        fail ERROR "xctrace export of $schema wrote no $file"
+    phase_close "$phase" ok
+    run_limited "$limit_export" /dev/null "$run_dir/stderr.log" "$xmllint_path" --stream --noout --nonet "$run_dir/$file"
+    [ "$limited_status" = 0 ] || fail ERROR "$file is not a complete XML document (xmllint exited $limited_status)"
+}
+
+export_all() {
+    local file bytes=0 size
+    export_toc
+    export_table exportRefresh display-vsyncs-interval refresh.xml
+    export_table exportTimeInfo time-info time-info.xml
+    export_table exportSignposts os-signpost signposts.xml
+    export_table exportFootprint activity-monitor-process-live footprint.xml
+    for file in toc refresh time-info signposts footprint; do
+        size=$(tree_bytes "$run_dir/$file.xml") || fail ERROR "cannot measure $file.xml"
+        bytes=$((bytes + size))
+    done
+    fact files.exportBytes "$bytes"
+    raise_high_water 0 0 "$bytes"
+}
+
+# Records what the launch keeps of its recording. capture.trace and RUN/tmp, with any raw trace in it,
+# stay in OUTPUT on every path, a PASS included, until their owner approves their deletion: bench-marks removes
+# neither. Each goes in result.json's recording.retained and in the manifest's retained list with its path,
+# identity and bytes, null when it is absent or cannot be measured, beside the free space read with them kept.
+# A launch records it once, and only once the manifest holds it: a second record_result, from fail, adds
+# nothing after a record that held and tries again after one that failed. Returns 1, the manifest as it
+# was, when the entry, its fact or the manifest cannot be written.
+record_retention() {
+    local entry
+    [ "$retention_recorded" = 0 ] || return 0
+    entry=$("$jq" -n -c --arg run "$run_id" --argjson attempt "$attempt_number" \
+        --argjson bundle "$(retained_entry "$run_dir/capture.trace")" --argjson rawFolder "$(retained_entry "$run_dir/tmp")" \
+        --argjson rawTrace "$(retained_entry "$ktrace_path")" --argjson outputFree "$(available_bytes "$output" || echo null)" \
+        --argjson tmpFree "$(available_bytes "$tmp_dir" || echo null)" --argjson dataFree "$(available_bytes "$data_volume" || echo null)" \
+        '{run: $run, attempt: $attempt, state: "retained", bundle: $bundle, rawFolder: $rawFolder, rawTrace: $rawTrace,
+          freeBytes: {output: $outputFree, temporaryFolder: $tmpFree, dataVolume: $dataFree}}') || return 1
+    fact recording.retained "$entry" || return 1
+    manifest_update '.retained += [$entry]' --argjson entry "$entry" || return 1
+    retention_recorded=1
+}
+
+# What record_retention records of PATH: its path, identity (device:inode|type, links not followed) and
+# bytes, each null when it cannot be read; null when PATH is empty or nothing is there.
+retained_entry() {
+    local identity bytes
+    if [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; then
+        echo null
+        return 0
+    fi
+    identity=$("$stat" -f '%d:%i|%HT' -- "$1") || identity=""
+    bytes=$(tree_bytes "$1") || bytes=null
+    "$jq" -n -c --arg path "$1" --arg identity "$identity" --argjson bytes "$bytes" \
+        '{path: $path, identity: (if $identity == "" then null else $identity end), bytes: $bytes}'
+}
+
+# Writes what the analyzer needs from the runner: the run, its fixture, the peak read, the screen.
+write_context() {
+    write_file "$run_dir/context.json" "$jq" -n --arg run "$run_id" --arg workload "$workload" --arg list "$list" --arg board "$board" \
+        --arg boardSha "$(sha256 "$board/board.json")" --arg scenario "$scenario" \
+        --slurpfile facts "$run_dir/facts.jsonl" --slurpfile events "$run_dir/events.jsonl" \
+        --argjson screen "$display_json" \
+        '(reduce $facts[] as $fact ({}; setpath($fact.key | split("."); $fact.value))) as $known
+         | ($events | map({(.event): .utc}) | add) as $at
+         | {run: $run, workload: $workload, scenario: $scenario, list: $list,
+            fixture: {board: $board, boardSha256: $boardSha},
+            footprint: {status: ($known.footprint.exitStatus // null), startUtc: $at.footprintStarted, endUtc: $at.footprintEnded},
+            launch: {helperDispatchedUtc: $at.helperDispatched, markersUtc: $at.markersSeen, usr1Utc: $at.usr1},
+            publicationUtc: $at.published, screen: $screen}'
+}
+
+# Holds window 1's geometry at measurement to the collection's: the last screen and the last size
+# frames.json records for window 1 at or before its path start, by the order of its events, and the tile
+# size and render scales bench-marks-report read from the log. Sets run_status INVALID, with the cause,
+# when any of them is missing, unreadable or differs from the collection's first judged launch's.
+check_window_geometry() {
+    local tiles geometry missing
+    tiles=$("$jq" -c '.tileGeometry | if . == null then null else {tileWidth, tileHeight, renderScales} end' \
+        "$run_dir/analysis.json") || tiles=null
+    geometry=$("$jq" -c --argjson tiles "$tiles" '.path.start as $start
+        | [.events[]? | select(.window == 1 and .time <= $start)] as $events
+        | {screen: ([$events[] | select(.kind == "windowScreen") | .detail] | last),
+           size: ([$events[] | select(.kind == "windowResized") | .detail] | last), tiles: $tiles}' "$log") || geometry=""
+    if [ -z "$geometry" ]; then
+        fact window1Geometry null
+        run_status=INVALID
+        run_cause="jq could not read window 1's geometry from frames.json"
+        return 0
+    fi
+    fact window1Geometry "$geometry"
+    missing=$("$jq" -r '[to_entries[] | select(.value == null) | .key] | join(", ")' <<<"$geometry")
+    if [ -n "$missing" ]; then
+        run_status=INVALID
+        run_cause="window 1's geometry at its path start lacks its $missing (result.json window1Geometry)"
+    elif "$jq" -e '.windowGeometry == null' "$manifest" >/dev/null; then
+        manifest_update '.windowGeometry = $geometry' --argjson geometry "$geometry"
+    elif ! "$jq" -e --argjson geometry "$geometry" '.windowGeometry == $geometry' "$manifest" >/dev/null; then
+        run_status=INVALID
+        run_cause="window 1's screen, size, tiles or render scales differ from the collection's (result.json window1Geometry, manifest.json windowGeometry)"
+    fi
+}
+
+# Runs bench-report and bench-marks-report on the launch's evidence. Sets run_status and run_cause.
+judge() {
+    local report_status analyzer_status first_error viewport
+    phase_open benchReport "$limit_report" ERROR
+    run_limited "$limit_report" "$run_dir/report.txt" "$run_dir/report.err" "$benchreport" "$log"
+    report_status=$limited_status
+    event benchReportExited "$report_status"
+    phase_close benchReport "exit $report_status"
+    if [ "$report_status" = timeout ]; then
+        fact benchReport.exitStatus null
+    else
+        fact benchReport.exitStatus "$report_status"
+    fi
+    write_context
+    phase_open analyzer "$limit_report" ERROR
+    run_limited "$limit_report" "$run_dir/analysis.json" "$run_dir/analysis.err" \
+        "$analyzer" "$run_dir" "$tack_pid" "$base" "$policy"
+    analyzer_status=$limited_status
+    event analyzerExited "$analyzer_status"
+    phase_close analyzer "exit $analyzer_status"
+    if [ "$analyzer_status" = timeout ]; then
+        fact analyzer.exitStatus null
+    else
+        fact analyzer.exitStatus "$analyzer_status"
+    fi
+    # One object, for this launch, whose status the exit allows: 0 for PASS or MISS, 1 for INVALID or ERROR.
+    if { [ "$analyzer_status" = 0 ] || [ "$analyzer_status" = 1 ]; } &&
+        "$jq" -e -s --arg run "$run_id" --argjson pid "$tack_pid" --arg base "$base" --arg policy "$policy" \
+            --argjson exit "$analyzer_status" \
+            'length == 1 and (.[0] | type == "object" and .run == $run and .pid == $pid and .base == $base
+                and .policy == $policy and (.status | if $exit == 0 then IN("PASS", "MISS") else IN("INVALID", "ERROR") end))' \
+            "$run_dir/analysis.json" >/dev/null 2>&1; then
+        run_status=$("$jq" -r '.status' "$run_dir/analysis.json")
+        run_cause=$("$jq" -r '.cause // ""' "$run_dir/analysis.json")
+    else
+        run_status=ERROR
+        run_cause="bench-marks-report exited $analyzer_status without one analysis of this launch whose status that exit allows (analysis.json, analysis.err)"
+    fi
+    if [ "$report_status" = timeout ] || [ "$report_status" = 2 ]; then
+        run_status=ERROR
+        run_cause="bench-report exited $report_status (report.err)"
+    elif [ "$report_status" != 0 ] && { [ "$run_status" = PASS ] || [ "$run_status" = MISS ]; }; then
+        first_error=""
+        read -r first_error <"$run_dir/report.err" || true
+        run_status=INVALID
+        run_cause="bench-report exited $report_status: $first_error"
+    fi
+    # Every launch, control included, must measure window 1 at the collection's geometry.
+    if [ "$run_status" = PASS ] || [ "$run_status" = MISS ]; then
+        check_window_geometry
+    fi
+    if [ "$policy" != control ] && { [ "$run_status" = PASS ] || [ "$run_status" = MISS ]; }; then
+        viewport=$("$jq" -c '.markedBoard | [.deviceWidth, .deviceHeight]' "$log")
+        fact viewport "$viewport"
+        if "$jq" -e '.viewport == null' "$manifest" >/dev/null; then
+            manifest_update '.viewport = $viewport' --argjson viewport "$viewport"
+        elif ! "$jq" -e --argjson viewport "$viewport" '.viewport == $viewport' "$manifest" >/dev/null; then
+            run_status=INVALID
+            run_cause="window 1's drawable was $viewport, not the collection's $("$jq" -c '.viewport' "$manifest")"
+        fi
+    fi
+}
+
+# One scheduled launch, from its preflight to its row.
+launch() {
+    local entry dir
+    entry=$("$jq" -r --argjson index "$1" '.schedule[$index] | "\(.id) \(.workload) \(.base) \(.policy) \(.trial)"' "$manifest")
+    read -r run_id workload base policy trial <<<"$entry"
+    if [ "$policy" = control ]; then
+        board="$fixtures_real/$workload-control.tack"
+        list="$output/fixture/before.json"
+        scenario=$base
+    else
+        board="$fixtures_real/$workload.tack"
+        list="$output/fixture/$workload-list.json"
+        scenario=$base
+        [ "$policy" = full ] || scenario="$base+coarse"
+    fi
+    check_launch "$run_id"
+    dir="$attempt_dir/$run_id"
+    "$mkdir" -m 700 "$dir" || preflight_fail "$run_id: cannot create $dir"
+    run_dir=$dir
+    log="$run_dir/frames.json"
+    : >"$run_dir/facts.jsonl"
+    : >"$run_dir/phases.jsonl"
+    : >"$run_dir/events.jsonl"
+    fact_string run "$run_id"
+    fact attempt "$attempt_number"
+    fact_string workload "$workload"
+    fact_string base "$base"
+    fact_string policy "$policy"
+    fact trial "$trial"
+    fact_string scenario "$scenario"
+    fact_string board "$board"
+    fact preflight "$preflight_json"
+    if [ "$mode" = full ] && [ "$run_id" = "$watch_run" ]; then
+        printf 'WATCH ONCE %s\n' "$run_id"
+    fi
+    start_recording
+    open_board
+    identify_tack
+    play_path
+    stop_recording
+    claim_ktrace
+    export_all
+    # The launch ran: a fixture it cannot read now fails the launch, with its evidence, not the preflight.
+    read_fixture_files || fail ERROR "after the launch, $fixture_fault"
+    "$jq" -e --argjson files "$fixture_files_json" '.settings.fixtureFiles == $files' "$manifest" >/dev/null ||
+        fail INVALID "the fixtures changed during the launch"
+    judge
+    event judged
+    case "$run_status" in
+        PASS | MISS) record_result "$run_status" "$run_cause" ;;
+        *) fail "$run_status" "$run_cause" ;;
+    esac
+    run_id="" run_dir="" key="" recorder_interrupted=0 tack_pid="" tack_lstart="" tack_comm="" tack_dispatched=0
+    retention_recorded=0 ktrace_path="" ktrace_before_idents=""
+}
+
+# The schedule, one JSON line per launch: four blocks, corner and dense on c then b, each three
+# trials of the three policies in the trial's order; smoke takes trial 1's coarse launch of each block.
+list_schedule() {
+    local block trial policies policy
+    for block in corner:c corner:b dense:c dense:b; do
+        for trial in 1 2 3; do
+            case "$trial" in
+                1) policies="coarse control full" ;;
+                2) policies="control full coarse" ;;
+                3) policies="full coarse control" ;;
+            esac
+            for policy in $policies; do
+                if [ "$mode" = smoke ] && { [ "$trial" != 1 ] || [ "$policy" != coarse ]; }; then
+                    continue
+                fi
+                "$jq" -n -c --arg workload "${block%:*}" --arg base "${block#*:}" --arg policy "$policy" \
+                    --argjson trial "$trial" --arg mode "$mode" \
+                    '"\($workload)-\($base)-\($policy)-\($trial)" as $id
+                     | {id: $id, workload: $workload, base: $base, policy: $policy, trial: $trial,
+                        triplet: (if $mode == "smoke" then $id else "\($workload)-\($base)-\($trial)" end)}'
+            done
+        done
+    done
+}
+schedule_json=$(list_schedule | "$jq" -s -c .)
+# Each tool by the path PATH gives it: for a tool bound_tools routes through run_until, the path it keeps in
+# NAME_path.
+tools_json=$(for name in $tool_names; do
+    path_name=$name
+    [ "${!path_name}" != "bounded_$name" ] || path_name=${name}_path
+    "$jq" -n -c --arg name "$name" --arg path "${!path_name}" '{($name): $path}'
+done | "$jq" -s -c add)
+
+if [ "$restart" = 0 ]; then
+    now
+    write_file "$manifest" "$jq" -n --arg mode "$mode" --arg created "$now_utc" --argjson schedule "$schedule_json" \
+        --argjson tools "$tools_json" --arg watch "$watch_run" \
+        --argjson limits "$("$jq" -n -c --argjson n "$limit_notification" --argjson m "$limit_markers" \
+            --argjson p "$limit_publication" --argjson f "$limit_peak" --argjson r "$limit_recorder_stop" \
+            --argjson a "$limit_app_exit" --argjson e "$limit_export" --argjson b "$limit_report" \
+            '{notification: $n, markers: $m, publication: $p, peakRead: $f, recorderStop: $r, appExit: $a, eachExport: $e, eachReport: $b}')" \
+        --argjson allowances "$("$jq" -n -c --argjson b "$allowance_bundle" --argjson k "$allowance_ktrace" \
+            --argjson x "$allowance_exports" --argjson m "$margin_bytes" --argjson f "$floor_minimum_bytes" \
+            '{bundleBytes: $b, ktraceBytes: $k, exportBytes: $x, marginBytes: $m, floorMinimumBytes: $f}')" \
+        '{collection: "bench-marks", mode: $mode, state: "running", createdUtc: $created,
+          watch: (if $mode == "full" then $watch else null end), schedule: $schedule, settings: null,
+          tools: $tools, limitsSeconds: $limits, allowances: $allowances,
+          highWater: {bundleBytes: 0, ktraceBytes: 0, exportBytes: 0}, viewport: null, windowGeometry: null,
+          preflight: [], attempts: [], rows: {}, clock: {}, retained: []}'
+    collection_claimed=1
+else
+    "$jq" -e '.collection == "bench-marks"' "$manifest" >/dev/null 2>&1 ||
+        refuse_collection "OUTPUT holds a manifest.json that is not a bench-marks collection's"
+    "$jq" -e '.state == "stopped"' "$manifest" >/dev/null ||
+        refuse_collection "the collection in OUTPUT is marked running; restart only a stopped collection"
+    "$jq" -e --arg mode "$mode" '.mode == $mode' "$manifest" >/dev/null ||
+        refuse_collection "OUTPUT holds a $("$jq" -r .mode "$manifest") collection; restart it in the same mode"
+    "$jq" -e --argjson schedule "$schedule_json" '.schedule == $schedule' "$manifest" >/dev/null ||
+        refuse_collection "OUTPUT holds another schedule"
+    "$jq" -e --argjson tools "$tools_json" '.tools == $tools' "$manifest" >/dev/null ||
+        refuse_collection "the tools on PATH differ from the collection's (manifest.json tools); restart with the same PATH"
+    # A row that stands, PASS or MISS, is skipped only while the result.json it came from says the same.
+    stood_rows=$("$jq" -r '.rows[] | select(.status == "PASS" or .status == "MISS") | [.run, .attempt, .status] | @tsv' "$manifest") ||
+        refuse_collection "cannot read the rows of manifest.json"
+    while IFS=$'\t' read -r row_run row_attempt row_status; do
+        [ -n "$row_run" ] || continue
+        row_result=$(printf '%s/attempt-%03d/%s/result.json' "$output" "$row_attempt" "$row_run")
+        if ! { [ -f "$row_result" ] && [ ! -L "$row_result" ] &&
+            "$jq" -e --arg run "$row_run" --arg status "$row_status" '.status == $status and .run == $run' "$row_result" >/dev/null 2>&1; }; then
+            refuse_collection "$row_run's $row_status row has no result.json that gives it in attempt $row_attempt; restart in a fresh OUTPUT"
+        fi
+    done <<<"$stood_rows"
+    # A process an earlier attempt left running is part of a live prior run while it lasts.
+    check_survivors
+    manifest_update '.state = "running"'
+    collection_claimed=1
+fi
+
+# Where this attempt starts: the first launch of the first triplet without valid results for every
+# launch. Earlier triplets keep their results.
+start_index=$("$jq" '.rows as $rows | .schedule as $schedule
+    | ([$schedule[] | select(($rows[.id].status // "") | IN("PASS", "MISS") | not) | .triplet][0]) as $triplet
+    | if $triplet == null then -1 else ([$schedule | to_entries[] | select(.value.triplet == $triplet) | .key] | min) end' \
+    "$manifest")
+if [ "$start_index" = -1 ]; then
+    manifest_update '.state = "stopped"'
+    usage_error "every scheduled launch in OUTPUT already has a valid result"
+fi
+# attempt_number is set once the manifest lists this attempt: only then may an exit edit .attempts[-1].
+reserve_attempt
+now
+manifest_update '.attempts += [{number: $number, startedUtc: $utc, firstRun: $schedule[$index].id, runs: [], preflightError: null}]' \
+    --argjson number "$reserved_attempt" --arg utc "$now_utc" --argjson schedule "$schedule_json" --argjson index "$start_index"
+attempt_number=$reserved_attempt
+
+resolve_tmp
+read_settings
+# A collection whose first attempt stopped before it read the settings takes this attempt's.
+if [ "$restart" = 0 ] || "$jq" -e '.settings == null' "$manifest" >/dev/null; then
+    # The whole fixture set is copied before the settings name it: a copy an interrupted attempt left
+    # unfinished is made again from FIXTURES, and nothing reads it until it matches the hashes recorded.
+    [ -d "$output/fixture" ] || "$mkdir" -m 700 "$output/fixture" || preflight_fail "cannot create OUTPUT/fixture"
+    for file in before.json corner.json dense.json corner-list.json dense-list.json; do
+        "$cp" "$fixtures_real/$file" "$output/fixture/$file" || preflight_fail "cannot copy FIXTURES/$file to OUTPUT/fixture"
+    done
+    manifest_update '.settings = $settings' --argjson settings "$settings_json"
+    verify_fixture_copies
+else
+    "$jq" -e --argjson settings "$settings_json" '.settings == $settings' "$manifest" >/dev/null ||
+        preflight_fail "the build, fixtures, display or system differ from the collection's; changes need a fresh OUTPUT and the whole schedule"
+fi
+verify_fixtures
+check_tracing
+
+schedule_length=$("$jq" '.schedule | length' "$manifest")
+index=$start_index
+while [ "$index" -lt "$schedule_length" ]; do
+    launch "$index"
+    index=$((index + 1))
+done
+end_attempt "$("$jq" '[(.schedule[].id as $id | .rows[$id]), (.priorMisses // [])[] | select(.status == "MISS" and .policy != "full")]
+    | if length > 0 then 3 else 0 end' "$manifest")"

@@ -1,0 +1,19 @@
+# Transient files
+*.lock
+*.tmp
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor and tool config
+.vscode/
+.idea/
+.obsidian/
+*.swp
+*.swo
+*~
+
+# Swift build output
+.build/
