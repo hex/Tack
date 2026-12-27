@@ -3,12 +3,12 @@
   <channel>
     <title>Tack</title>
     <item>
-      <title>Tack 2026.12.2</title>
-      <pubDate>Tue, 22 Dec 2026 11:09:13 +0000</pubDate>
-      <sparkle:version>2026122002</sparkle:version>
-      <sparkle:shortVersionString>2026.12.2</sparkle:shortVersionString>
+      <title>Tack 2026.12.4</title>
+      <pubDate>Sun, 27 Dec 2026 20:21:57 +0000</pubDate>
+      <sparkle:version>2026122704</sparkle:version>
+      <sparkle:shortVersionString>2026.12.4</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/hex/Tack/releases/download/v2026.12.2/Tack-2026.12.2.dmg" length="4601311" type="application/octet-stream" sparkle:edSignature="p+y1nEOJjdj85FyKCNoz5avY2Qh2T6ZpDeHWr52Ri5SXEPkdeMTlsqFqhnuIrealL3JFHQ8QAbpX4n55eJvMBA=="/>
+      <enclosure url="https://github.com/hex/Tack/releases/download/v2026.12.4/Tack-2026.12.4.dmg" length="7927915" type="application/octet-stream" sparkle:edSignature="apWa1eJ17I3ZjkMDLNirWFMirOAx62OV7vA5pC6BncY6MPDsQvigqYkrWxg8VGG9Kb+GtZX2IqErAkJB6JKWCw=="/>
     </item>
   </channel>
 </rss>
