@@ -20,21 +20,25 @@ public final class BoardWatcher: Sendable {
 
     public init(boardAt url: URL, onRead: @escaping @Sendable (Result<BoardSnapshot, TackError>) -> Void) {
         let path = url.path(percentEncoded: false)
+        var info = stat()
         let descriptor = open(path, O_EVTONLY | O_CLOEXEC)
         let read: @Sendable () -> Result<BoardSnapshot, TackError>
-        if descriptor >= 0 {
-            var info = stat()
-            precondition(fstat(descriptor, &info) == 0, "fstat of the open folder \(path) failed: \(String(cString: strerror(errno)))")
-            let folderID = FolderID(info)
-            read = { readBoard(at: url, from: folderID) }
-            source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: queue)
-        } else {
+        if descriptor < 0 {
             let failure = errno
             let error: TackError = failure == ENOENT
                 ? .boardNotFound(path: path) : .io(operation: "open", path: path, errno: failure)
             read = { .failure(error) }
             source = nil
+        } else if fstat(descriptor, &info) != 0 {
+            let failure = errno
+            close(descriptor)
+            read = { .failure(.io(operation: "fstat", path: path, errno: failure)) }
+            source = nil
+        } else {
+            let folderID = FileID(info)
+            read = { readBoard(at: url, from: folderID) }
+            source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: queue)
         }
         let deliver: @Sendable () -> Void = { [weak self] in
             guard let self, !stopped.load(ordering: .sequentiallyConsistent) else { return }
@@ -66,17 +70,15 @@ public final class BoardWatcher: Sendable {
 /// Reads the board at `url`, then checks that the path still leads to the folder `folderID` names.
 /// The check comes last, so a board read from a folder made at the path since is never taken for
 /// the folder held: the path no longer leads to it.
-private func readBoard(at url: URL, from folderID: FolderID) -> Result<BoardSnapshot, TackError> {
+private func readBoard(at url: URL, from folderID: FileID) -> Result<BoardSnapshot, TackError> {
     let reading = Result { () throws(TackError) -> BoardSnapshot in
         let folder = try BoardFolder.open(at: url)
         return BoardSnapshot(folder: folder, board: try folder.read(), folderID: folderID)
     }
-    let path = url.path(percentEncoded: false)
-    var info = stat()
-    guard stat(path, &info) == 0 else {
-        let failure = errno
-        return .failure(failure == ENOENT ? .boardNotFound(path: path) : .io(operation: "open", path: path, errno: failure))
+    do {
+        try folderID.confirmBoard(at: url.filePath)
+    } catch {
+        return .failure(error)
     }
-    guard FolderID(info) == folderID else { return .failure(.boardNotFound(path: path)) }
     return reading
 }

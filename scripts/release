@@ -66,25 +66,28 @@ versions=$package/release/version
 build=
 previous=2
 seen=" "
-row='^([0-9]+\.[0-9]+\.[0-9]+) ([1-9][0-9]{9})$'
+row='^([0-9]+\.[0-9]+\.[0-9]+) ([1-9][0-9]{9})( rehearsal)?$'
 while IFS= read -r line || [ -n "$line" ]; do
-    [[ $line =~ $row ]] || fail "expected '<version> <YYYYMMDDNN>' in $versions, got '$line'"
+    [[ $line =~ $row ]] || fail "expected '<version> <YYYYMMDDNN> [rehearsal]' in $versions, got '$line'"
     name=${BASH_REMATCH[1]}
     number=${BASH_REMATCH[2]}
     ((number > previous)) || fail "build $number of $name in $versions must be above $previous"
     previous=$number
     [[ $seen != *" $name "* ]] || fail "$versions lists $name twice"
     seen="$seen$name "
-    if [ "$name" = "$version" ]; then build=$number; fi
+    if [ "$name" = "$version" ]; then
+        build=$number
+        rehearsal=${BASH_REMATCH[3]-}
+    fi
 done < "$versions"
 [ -n "$build" ] || fail "$versions has no version $version"
 
-# 2026.12.1 is a private rehearsal with addresses of its own; every other version has the public ones.
+# Only a row marked rehearsal takes addresses of its own.
 https='^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[^[:space:]<>"#]*)?$'
 feed_url=https://hex.github.io/Tack/appcast.xml
 dmg=Tack-$version.dmg
 dmg_url=https://github.com/hex/Tack/releases/download/v$version/$dmg
-if [ "$version" = 2026.12.1 ]; then
+if [ -n "$rehearsal" ]; then
     feed_url=${TACK_FEED_URL-}
     dmg_url=${TACK_ENCLOSURE_URL-}
     [[ $step != stage || $feed_url =~ $https ]] ||
@@ -274,7 +277,7 @@ sign() {
     copy_app "$dir/key/Tack.app"
     expect_version "$app"
     address=$(field "$app" SUFeedURL)
-    if [ "$version" = 2026.12.1 ]; then
+    if [ -n "$rehearsal" ]; then
         [[ $address =~ $https ]] || fail "expected SUFeedURL of $app to be an https address, got $address"
     else
         expect_field "$app" SUFeedURL "$feed_url"

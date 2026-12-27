@@ -33,7 +33,7 @@ private func line(_ number: Int, from: MarkPoint, to: MarkPoint) -> Mark {
 
 /// What making a painter of `marks` for a 512 x 512 px context built, or the error it failed with.
 private func work(
-    _ marks: [Mark], layout: BoardLayout = BoardLayout(board: .empty), origin: ScenePoint = ScenePoint(x: 0, y: 0),
+    _ marks: [Mark], layout: BoardLayout = BoardLayout(rounds: []), origin: ScenePoint = ScenePoint(x: 0, y: 0),
     scale: Double = 1
 ) -> Result<MarkWork, TackError> {
     var work = MarkWork()
@@ -116,7 +116,7 @@ func clippedNotesKeepRefusalOrder() throws {
     try writeImage(folder.path("square.png"), width: 100, height: 100, shade: 1)
     #expect(try tack("add", "p.tack", "square.png", in: folder).status == 0)
     let board = try BoardFolder.open(at: URL(fileURLWithPath: folder.path("p.tack"), isDirectory: true)).read()
-    let layout = BoardLayout(board: board)
+    let layout = BoardLayout(rounds: board.rounds)
     let placement = try #require(layout.placements.first)
     try #require(placement.imageFrame == SceneRect(x: 0, y: 48, width: 100, height: 100))
     let panel = placement.panel.id
@@ -162,7 +162,7 @@ private func wraps(
         var work = MarkWork()
         do throws(TackError) {
             _ = try MarkPainter(
-                marks: marks, layout: BoardLayout(board: .empty), origin: origin, scale: scale, width: tile, height: tile,
+                marks: marks, layout: BoardLayout(rounds: []), origin: origin, scale: scale, width: tile, height: tile,
                 lines: .lane(lane, generation: generation, live: live), work: &work)
         } catch {
             return .failure(error)
@@ -232,7 +232,7 @@ func cachedPixelsMatchFresh() throws {
     #expect(try tack("new", "p.tack", in: folder).status == 0)
     try writeImage(folder.path("wide.png"), width: 200, height: 120, shade: 1)
     #expect(try tack("add", "p.tack", "wide.png", in: folder).status == 0)
-    let layout = BoardLayout(board: try BoardFolder.open(at: URL(fileURLWithPath: folder.path("p.tack"), isDirectory: true)).read())
+    let layout = BoardLayout(rounds: try BoardFolder.open(at: URL(fileURLWithPath: folder.path("p.tack"), isDirectory: true)).read().rounds)
     let placement = try #require(layout.placements.first)
     try #require(placement.imageFrame == SceneRect(x: 0, y: 48, width: 200, height: 120))
     let panel = placement.panel.id
@@ -301,7 +301,7 @@ func lanesKeepOnlyLiveLines() async {
         { lane in
             var work = MarkWork()
             _ = try? MarkPainter(
-                marks: text, layout: BoardLayout(board: .empty), origin: ScenePoint(x: 0, y: 0), scale: 1, width: tile,
+                marks: text, layout: BoardLayout(rounds: []), origin: ScenePoint(x: 0, y: 0), scale: 1, width: tile,
                 height: tile, lines: .lane(lane, generation: generation, live: live), work: &work)
             return (lane, lane.held.notes)
         }

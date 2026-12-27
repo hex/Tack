@@ -3,6 +3,11 @@ import CoreText
 import Dispatch
 import Foundation
 
+extension Note {
+    /// The height of the painted lines with the padding above and below them, in pixels.
+    public var measuredHeight: Double { NoteLines(self).height }
+}
+
 /// A note's text set in lines, in scene pixels: the same at every scale and wherever the note lies.
 struct NoteLines {
     /// Top to bottom, a blank line included as an empty one.
@@ -70,7 +75,7 @@ struct NoteLines {
 /// All that decides a note's lines: its text byte for byte, since strings that compare equal can spell a
 /// letter with other code points, and the size, the box's width and the colour the text is set with. The
 /// font is the system UI font at the size, so the lines hold while the system's fonts stay as they are.
-private struct NoteLinesKey: Hashable {
+struct NoteLinesKey: Hashable {
     let text: [UInt8]
     let size: Double
     let width: Double

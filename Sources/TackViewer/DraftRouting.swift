@@ -6,8 +6,11 @@ import TackCore
 public enum FailedAddStep: Equatable, Sendable {
     /// The drop's round is on the board: read the board again.
     case readAgain
-    /// The drop's round is not on the board: offer to add the same drop again.
+    /// The drop's round never was on the board: offer to add the same drop again.
     case offerRetry
+    /// The drop's round may have been on the board and removed: have the board looked at, and do not add the drop
+    /// again.
+    case checkBoard
     /// What came of the drop is unknown: leave the board as it is, and do not add the drop again.
     case nothing
 }
@@ -17,6 +20,7 @@ extension DropCommit {
         switch self {
         case .committed: .readAgain
         case .notCommitted: .offerRetry
+        case .mayHaveBeenRemoved: .checkBoard
         case .recordNamesOther, .unreadable: .nothing
         }
     }
@@ -140,6 +144,30 @@ public enum DraftEffect: Equatable, Sendable {
     case session(SessionEffect)
 }
 
+/// A change made by hand in a window and being written to its board, or made ready for that.
+enum HandWrite: Equatable, Sendable {
+    /// To the sheets themselves.
+    case sheets(SheetWrite)
+    /// To what is on one.
+    case edit(EditWrite)
+    /// The Open comments of a saved board, sent as one batch.
+    case send(SendWrite)
+    /// Images dropped on the window of a saved board.
+    case round(RoundWrite)
+    /// An image pasted, which a file is made of before it is written to a board.
+    case paste(PastedImage)
+
+    var window: WindowID {
+        switch self {
+        case .sheets(let write): write.window
+        case .edit(let write): write.window
+        case .send(let write): write.window
+        case .round(let write): write.window
+        case .paste(let paste): paste.window
+        }
+    }
+}
+
 /// What asking to quit gives.
 public enum QuitStart: Equatable, Sendable {
     /// Quit now: no temporary board is left to settle.
@@ -174,17 +202,19 @@ public struct DraftRouting: ~Copyable, Sendable {
     /// The openings asked for whose outcome was not given yet.
     private var openings: [DraftOpening] = []
     /// The copies of saved boards being made.
-    private var copies: [SavedCopy] = []
+    private(set) var copies: [SavedCopy] = []
     /// The PNGs of boards being written.
     private(set) var pictures: [BoardPicture] = []
+    /// What is being written to boards, saved or temporary, for changes made by hand: one at a time for a window.
+    private(set) var handWrites: [HandWrite] = []
     /// The boards a crash left, not held here, that recovery is moving to the Trash.
     private(set) var trashing: Set<DraftID> = []
 
     /// The quit asked for, until the app told AppKit it was answered no.
     private enum Quit: Equatable {
         case none
-        /// It waits on a question, a write, an opening, a copy of a saved board, a PNG of a board or recovery's move
-        /// to the Trash.
+        /// It waits on a question, a write, an opening, a copy of a saved board, a PNG of a board, a change made by hand to
+        /// a board or recovery's move to the Trash.
         case waiting
         /// It is answered, yes when true, and AppKit has not been told yet.
         case answered(Bool)
@@ -205,12 +235,22 @@ public struct DraftRouting: ~Copyable, Sendable {
             .appending(path: DraftStore.boardName, directoryHint: .isDirectory)
     }
 
+    /// The files of the images that a board is being made of, that are being added to one, or that are offered to add again.
+    var sources: Set<URL> {
+        let made = openings.flatMap { opening in
+            if case .make(let images) = opening.work { images } else { [ImportRequest]() }
+        }
+        let rounds = handWrites.compactMap { if case .round(let write) = $0 { write.drop } else { nil } }
+        return Set((made + (session.adding + retries.values + rounds).flatMap(\.images)).map(\.source))
+    }
+
     /// Whether what came of `opening` is still to be given to `opened`.
     func isOpening(_ opening: DraftOpening) -> Bool { openings.contains(opening) }
 
-    /// Makes a temporary board whose first round holds `images`, one row in this order.
-    public mutating func start(_ images: [ImportRequest]) -> [DraftEffect] {
-        [open(.make(images))]
+    /// Makes a temporary board whose first round holds `images`, one row in this order. `quitWaits` when they are of a change
+    /// made by hand that a quit waits for: it then waits for the board too.
+    public mutating func start(_ images: [ImportRequest], quitWaits: Bool = false) -> [DraftEffect] {
+        [open(.make(images), quitWaits: quitWaits)]
     }
 
     /// Reopens the temporary board `id`, which a URL event, an offer or recovery's Reopen leads to: one
@@ -229,8 +269,8 @@ public struct DraftRouting: ~Copyable, Sendable {
         return retired[id].map { [.refused(.retired(id, $0))] }
     }
 
-    private mutating func open(_ work: DraftOpening.Work) -> DraftEffect {
-        guard quit == .none else { return .refused(.quitting) }
+    private mutating func open(_ work: DraftOpening.Work, quitWaits: Bool = false) -> DraftEffect {
+        guard quit == .none || quitWaits else { return .refused(.quitting) }
         let opening = DraftOpening(work, in: store)
         openings.append(opening)
         return .open(opening)
@@ -245,7 +285,7 @@ public struct DraftRouting: ~Copyable, Sendable {
         let effects = take(outcome, of: completed.opening)
         guard quit == .waiting else { return effects }
         if case .failure(.notMade) = outcome { return effects + noToQuit(session.stopQuit()).map(DraftEffect.session) }
-        return effects + record(session.requestQuit()).map(DraftEffect.session)
+        return effects + askToQuit().map(DraftEffect.session)
     }
 
     private mutating func take(_ outcome: Result<OpenedDraft, OpeningRefusal>, of opening: DraftOpening) -> [DraftEffect] {
@@ -318,11 +358,18 @@ public struct DraftRouting: ~Copyable, Sendable {
     /// Takes the answer to `question`, as `DraftSession.answer` does, from its sheet or a panel the sheet
     /// led to, which closes with it.
     public mutating func answer(_ answer: CloseAnswer, to question: CloseQuestion) -> [SessionEffect] {
-        if self.question == question {
-            self.question = nil
-            if answer == .cancel { closing.remove(question.draft) }
-        }
-        return record(session.answer(answer, to: question))
+        let cancels = self.question == question && answer == .cancel
+        if self.question == question { self.question = nil }
+        if cancels { closing.remove(question.draft) }
+        let effects = session.answer(answer, to: question)
+        return record(cancels ? stoppingQuit(effects, after: 0) : effects)
+    }
+
+    /// `effects` of what stops a quit, with the answer no to the one waiting after the first `leading` of them: the session
+    /// gives it itself, unless the quit waits for a change made by hand to a board and the session has not heard of it.
+    private func stoppingQuit(_ effects: [SessionEffect], after leading: Int) -> [SessionEffect] {
+        guard quit == .waiting, !effects.contains(.replyToQuit(false)) else { return effects }
+        return effects.prefix(leading) + [.replyToQuit(false)] + effects.dropFirst(leading)
     }
 
     /// Ends a write with what came of it, as `DraftSession.complete` does. A failed add whose drop is
@@ -330,9 +377,12 @@ public struct DraftRouting: ~Copyable, Sendable {
     public mutating func complete(_ completed: CompletedOperation) -> [SessionEffect] {
         let effects = session.complete(completed)
         for case .addFailed(let id, _, let commit) in effects {
-            guard case .add(let drop) = completed.operation.work else { preconditionFailure("only an add fails as one, not \(completed.operation.work)") }
-            retries[id] = commit.next == .offerRetry ? drop : nil
+            switch completed.operation.work {
+            case .add(let drop), .addAgain(let drop): retries[id] = commit.next == .offerRetry ? drop : nil
+            case .save, .copy, .trash: preconditionFailure("only an add fails as one, not \(completed.operation.work)")
+            }
         }
+        if case .trashFailed = effects.first { return record(stoppingQuit(effects, after: 1)) }
         return record(effects)
     }
 
@@ -343,7 +393,7 @@ public struct DraftRouting: ~Copyable, Sendable {
     /// twice.
     public mutating func retry(_ drop: Drop, on id: DraftID) -> WorkStart? {
         guard retries[id] == drop else { return nil }
-        let start = begin(.add(drop), on: id)
+        let start = begin(.addAgain(drop), on: id)
         if case .run = start { retries[id] = nil }
         return start
     }
@@ -358,7 +408,7 @@ public struct DraftRouting: ~Copyable, Sendable {
         case .approved: return .now
         }
         quit = .waiting
-        let effects = record(session.requestQuit())
+        let effects = askToQuit()
         guard effects != [.replyToQuit(true)] else {
             quit = .approved
             return .now
@@ -366,7 +416,14 @@ public struct DraftRouting: ~Copyable, Sendable {
         return .later(effects)
     }
 
-    /// Whether a copy of a saved board, or a PNG of a board, starts now: none does once a quit was asked for.
+    /// Has the session go on with the quit waiting. Its questions about the temporary boards come once no change made by
+    /// hand is being written: a refused one stops the quit, and an answer can move a board.
+    private mutating func askToQuit() -> [SessionEffect] {
+        handWrites.isEmpty ? record(session.requestQuit()) : []
+    }
+
+    /// Whether a copy of a saved board, a PNG of a board or a change made by hand to a board starts now: none does once a
+    /// quit was asked for.
     var startsCopies: Bool { quit == .none }
 
     /// Starts `copy`, of a saved board: a quit waits for it as it does for an opening. False when none starts.
@@ -398,6 +455,22 @@ public struct DraftRouting: ~Copyable, Sendable {
         return goOnQuitting(!stopsQuit)
     }
 
+    /// Starts `write`, of a change made by hand, for a window with no other under way: a quit waits for it as it does for a
+    /// copy.
+    mutating func begin(_ write: HandWrite) {
+        precondition(startsCopies && !handWrites.contains { $0.window == write.window }, "window \(write.window) changes nothing by hand now")
+        handWrites.append(write)
+    }
+
+    /// `write` ended, made or not, as `ended` takes a copy. `next` then starts, for the same window, also with a quit
+    /// waiting, which waits for that one too. Nil when it ended already.
+    mutating func ended(_ write: HandWrite, made: Bool, next: HandWrite?) -> [SessionEffect]? {
+        guard let started = handWrites.firstIndex(of: write) else { return nil }
+        handWrites.remove(at: started)
+        if let next { handWrites.append(next) }
+        return goOnQuitting(made)
+    }
+
     /// Starts recovery's move of the board `id`, not held here, to the Trash: a quit waits for it as it does
     /// for a copy.
     mutating func beginTrashing(_ id: DraftID) {
@@ -414,7 +487,7 @@ public struct DraftRouting: ~Copyable, Sendable {
     /// Has a quit waiting go on once something it waits on ended, and answers it no when `goesOn` is false.
     private mutating func goOnQuitting(_ goesOn: Bool) -> [SessionEffect] {
         guard quit == .waiting else { return [] }
-        return goesOn ? record(session.requestQuit()) : noToQuit(session.stopQuit())
+        return goesOn ? askToQuit() : noToQuit(session.stopQuit())
     }
 
     /// Whether the app offers to cancel the quit by itself: only while it waits on work with no question open,
@@ -461,7 +534,7 @@ public struct DraftRouting: ~Copyable, Sendable {
             case .replyToQuit(let quits): quit = .answered(quits)
             case .added(let id, let added): if retries[id]?.round == added.round.id { retries[id] = nil }
             case .trashFailed(let id, _): closing.remove(id)
-            case .addFailed, .saveFailed, .copied, .copyFailed: break
+            case .addFailed, .kept, .saveFailed, .copied, .copyFailed: break
             }
         }
         return given
@@ -481,7 +554,7 @@ extension SessionEffect {
         switch self {
         case .added(let id, _), .addFailed(let id, _, _), .saved(let id, _), .saveFailed(let id, _), .copied(let id, _),
              .copyFailed(let id, _), .trashed(let id), .trashFailed(let id, _): id
-        case .run, .prompt, .withdraw, .closeWindow, .replyToQuit: nil
+        case .kept, .run, .prompt, .withdraw, .closeWindow, .replyToQuit: nil
         }
     }
 }

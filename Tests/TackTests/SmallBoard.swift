@@ -8,16 +8,17 @@ import TackCore
 ///   row 0: B0 at (0, 656), B1 at (380, 656).
 /// Positions are cell origins, which are the label bands' top-left corners; each image starts 48 px lower.
 struct SmallBoard {
-    let board: Board
+    let rounds: [Round]
     let a: [Panel]
     let b: [Panel]
 
     init() {
         a = (0..<5).map { _ in smallPanel(width: 100, height: 200) }
         b = (0..<2).map { _ in smallPanel(width: 300, height: 100) }
-        board = Board.empty
-            .appending(Round(id: .generate(), columns: ColumnCount(3)!, panels: a)!)
-            .appending(Round(id: .generate(), columns: ColumnCount(2)!, panels: b)!)
+        rounds = [
+            Round(id: .generate(), columns: ColumnCount(3)!, panels: a)!,
+            Round(id: .generate(), columns: ColumnCount(2)!, panels: b)!,
+        ]
     }
 }
 

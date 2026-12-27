@@ -178,8 +178,9 @@ extension RecoveryEntry {
 extension FoundState {
     fileprivate var message: String {
         switch self {
-        case .recoverable(_, .committed): "Its images are all on it."
+        case .recoverable(_, .committed): "The last images dropped on it were added."
         case .recoverable(_, .notCommitted): "The last images dropped on it are not on it."
+        case .recoverable(_, .mayHaveBeenRemoved): LastDrop.mayHaveBeenRemovedMessage
         case .recoverable(_, nil): "Its record names none of the rounds on it, so whose they are is not known."
         case .nothingAdded: "Nothing was ever added to it."
         case .saved(let board, let folderLeft):

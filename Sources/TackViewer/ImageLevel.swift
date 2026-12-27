@@ -1,5 +1,20 @@
 import TackCore
 
+/// The native pixels shared by every orientation and display size of one crop.
+public struct PictureSource: Hashable, Sendable {
+    public let image: ImageRef
+    public let crop: PictureTransform.Crop?
+
+    public init(image: ImageRef, crop: PictureTransform.Crop?) {
+        self.image = image
+        self.crop = crop
+    }
+
+    public init(_ panel: Panel) {
+        self.init(image: panel.image, crop: panel.transform.storedCrop)
+    }
+}
+
 /// The sizes an image's texture comes in: a thumbnail, which every panel has while its board names
 /// it, and larger ones, of which a panel holds at most one while its size on screen needs more.
 /// A reduced level is decoded with its longest side at 256, 512 or 1024 pixels. One that would be no
@@ -41,6 +56,14 @@ public enum ImageLevel: Int, CaseIterable, Comparable, Hashable, Sendable {
     public static func needed(for size: PixelSize, scale: Double) -> ImageLevel {
         let longest = max(size.width, size.height)
         return needed(imageLongestSide: longest, onScreen: Double(longest) * scale)
+    }
+
+    /// The display size selects a level. The native crop limits its resolution.
+    public static func needed(for transform: PictureTransform, scale: Double) -> ImageLevel {
+        let displayed = transform.displayed
+        let crop = transform.crop
+        let longest = max(crop.width, crop.height)
+        return needed(imageLongestSide: longest, onScreen: Double(max(displayed.width, displayed.height)) * scale)
     }
 
     /// The longest side, in pixels, of this level's texture of an image whose longest side is

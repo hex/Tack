@@ -31,7 +31,7 @@ func samplingFollowsTheRatioAndThePan() {
 @Test("The visible set keeps every panel whose label band or image overlaps the view, and no other; the visible images, only those whose image does")
 func visibleSetIncludesLabelBands() {
     let small = SmallBoard()
-    let layout = BoardLayout(board: small.board)
+    let layout = BoardLayout(rounds: small.rounds)
     // 180 x 125 points at 2x is 360 x 250 device pixels; at scale 1 with offset (0, -100) the view
     // shows scene x from 0 to 360 and y from 100 to 350.
     let viewport = Viewport(size: ViewSize(width: 180, height: 125), backingScale: 2)
@@ -70,8 +70,8 @@ func clipRectFarFromTheOrigin() {
             : PixelSize(width: 922, height: 2054)!
     }
     let panels = sizes.map { Panel(id: .generate(), label: nil, image: digest, size: $0) }
-    let board = Board.empty.appending(Round(id: .generate(), columns: ColumnCount(300)!, panels: panels)!)
-    let last = BoardLayout(board: board).placements[299].imageFrame
+    let round = Round(id: .generate(), columns: ColumnCount(300)!, panels: panels)!
+    let last = BoardLayout(rounds: [round]).placements[299].imageFrame
     #expect(last == SceneRect(x: 879_060, y: 200, width: 1300, height: 790))
 
     // 3024 x 1964 device pixels. At 32x the image's top-left corner is at 32 x (879,060, 200) =
@@ -100,7 +100,7 @@ func overlayUsesDrawnCamera() throws {
         ["op": "create", "id": n, "on": "board", "type": "line", "from": [190, 60], "to": [200, 60]],
     ], in: folder)
     let snapshot = try readSnapshot(folder.path("d.tack"))
-    let layout = BoardLayout(board: snapshot.board)
+    let layout = BoardLayout(rounds: snapshot.board.rounds)
     // Cells 100 wide and 48 + 60 tall, 80 apart: the second image starts at (180, 48).
     let second = layout.placements[1].imageFrame
     #expect(second == SceneRect(x: 180, y: 48, width: 100, height: 60))

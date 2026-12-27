@@ -1,5 +1,4 @@
 import TackCore
-import TackViewer
 import Testing
 
 /// The export width of a board of one 100-pixel-wide panel whose bounds are `height` pixels high: its label band
@@ -9,8 +8,8 @@ private func exportWidth(ofBoundsHeight height: Int) -> Int {
         id: .generate(), label: nil,
         image: ImageRef(digest: ImageDigest(rawValue: String(repeating: "d", count: 64))!, fileExtension: "png")!,
         size: PixelSize(width: 100, height: height - 48)!)
-    let layout = BoardLayout(board: Board.empty.appending(Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel])!))
-    return layout.exportWidth.value
+    let layout = BoardLayout(rounds: [Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel])!])
+    return layout.exportWidth(upTo: ExportWidth(2000)!).value
 }
 
 @Test("A board is exported 2000 pixels wide, or as wide as the limit of 67,108,864 pixels lets it be")

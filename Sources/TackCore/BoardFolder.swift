@@ -16,6 +16,14 @@ struct HeldBoard {
         self.root = root
         self.images = images
     }
+
+    /// The identity of the board folder. Given `shown`, the folder the caller means, fails with board-not-found when
+    /// this is another one, put at the board's path since.
+    func identity(expecting shown: FileID?) throws(TackError) -> FileID {
+        let found = try FileID(of: root, path: folder.path)
+        guard shown == nil || shown == found else { throw .boardNotFound(path: folder.path) }
+        return found
+    }
 }
 
 /// A board on disk: `name.tack/` holding board.json and images/.
@@ -84,9 +92,9 @@ public struct BoardFolder: Sendable {
         try checkName(of: URL(filePath: String(cString: resolved)))
     }
 
-    /// Creates an empty board at revision 0.
-    public static func create(at url: URL) throws(TackError) -> BoardFolder {
-        try stage(at: url).publish()
+    /// Creates an empty board at revision 0, its one sheet named `sheet`.
+    public static func create(at url: URL, naming sheet: SheetName = .initial) throws(TackError) -> BoardFolder {
+        try stage(at: url, naming: sheet).publish()
         return BoardFolder(url: url)
     }
 
@@ -96,7 +104,9 @@ public struct BoardFolder: Sendable {
     /// be looked up, at `url` as given and through its folder's real path, as `checkStoredPathsFit`
     /// tells it, for `publish()` to give it that path. Removes what it made on failure. `failure`, for tests, is asked before each `StageCall` and simulates that
     /// call failing with the errno it gives; nil, or a nil errno, makes the call.
-    static func stage(at url: URL, failure: ((StageCall) -> Int32?)? = nil) throws(TackError) -> StagedBoard {
+    static func stage(
+        at url: URL, naming sheet: SheetName = .initial, failure: ((StageCall) -> Int32?)? = nil
+    ) throws(TackError) -> StagedBoard {
         try checkName(of: url)
         var existing = stat()
         if lstat(url.filePath, &existing) == 0 { throw .boardExists(path: url.filePath) }
@@ -157,7 +167,7 @@ public struct BoardFolder: Sendable {
             }
             guard looked == 0 else { throw .io(operation: "create", path: images, errno: errno) }
             let boardFile = staging.appending(path: "board.json").filePath
-            let boardFileID = try writeNewFile("board.json", in: stage, path: boardFile, contents: BoardFile.encode(.empty))
+            let boardFileID = try writeNewFile("board.json", in: stage, path: boardFile, contents: BoardFile.encode(.empty(naming: sheet)))
             return StagedBoard(
                 url: url, staging: staging, stage: stage, folder: folderID, images: FileID(imagesEntry), boardFile: boardFileID)
         } catch {
@@ -193,13 +203,32 @@ public struct BoardFolder: Sendable {
         try BoardFile.parse(readFile(boardFile), file: boardFile)
     }
 
-    /// Imports the images and appends them to the board as one round, then writes the thumbnail file
-    /// of each image the board shows that has no valid one, outside the lock: the board as it stands
-    /// after the add, rounds other writers appended included. A thumbnail file not written does not
-    /// undo the round: it is returned with its error. A board at `Revision.last` refuses the round
-    /// with revision-exhausted: one at it when the add checks the board gets no image stored, and
-    /// one that reaches it before the add takes the lock has the images the add stored removed
-    /// again, those board.json names excepted.
+    /// The sheet `target` means, and the board's entries in the app's defaults, both of the one folder at the board's path
+    /// now, held open meanwhile.
+    public func find(_ target: SheetTarget) throws(TackError) -> (sheet: BoardSheet, defaults: SheetDefaults) {
+        let root = Darwin.open(path, O_SEARCH | O_CLOEXEC)
+        guard root >= 0 else {
+            let failure = errno
+            throw failure == ENOENT ? .boardNotFound(path: path) : .io(operation: "open", path: path, errno: failure)
+        }
+        defer { close(root) }
+        let sheet = try read(in: root).sheet(target, at: path)
+        guard let defaults = SheetDefaults(of: root, at: path) else { throw .boardNotFound(path: path) }
+        return (sheet, defaults)
+    }
+
+    /// Imports the images and appends them to the sheet `target` means as one round, then writes the
+    /// thumbnail file of each image the board shows, on any sheet, that has no valid one, outside the
+    /// lock: the board as it stands after the add, rounds other writers appended included. A thumbnail
+    /// file not written does not undo the round: it is returned with its error.
+    ///
+    /// A board that has no such sheet, or that has a sheet of the new one's name, refuses the round, as
+    /// `Board.sheet(for:at:)` tells it; so does a board at `Revision.last`, with revision-exhausted. A
+    /// board that refuses it when the add checks the board gets no image stored. One that comes to refuse
+    /// it before the add takes the lock has the images the add stored removed again, those board.json
+    /// names excepted, and so has one whose images folder cannot take, or no longer holds, every image of
+    /// the round. A sheet chosen by name is the one that has the name when the add checks the board, also
+    /// when it is renamed before the add takes the lock.
     ///
     /// The whole add goes to the folder at the board's path when the add starts, once that folder's
     /// real name has passed the .tack check. That folder moved or renamed while the add runs, or a
@@ -209,49 +238,64 @@ public struct BoardFolder: Sendable {
     /// goes through the board's path. A board whose folder or images folder is on a volume Tack cannot
     /// keep a board on, as `checkSupportedVolume` tells it, is refused before the add writes anything.
     public func addRound(
-        _ imports: [ImportRequest], columns: ColumnCount
-    ) throws(TackError) -> (board: Board, round: Round, thumbnailFailures: [ThumbnailFailure]) {
+        _ imports: [ImportRequest], columns: ColumnCount, to target: AddTarget = .sheet(.only)
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, round: Round, thumbnailFailures: [ThumbnailFailure]) {
         guard let first = imports.first else { throw .nothingToAdd }
         return try withHeldBoard { () throws(TackError) in
             try CheckedSource(first)
         } body: { (held, board, first) throws(TackError) in
-            try append(first, then: imports.dropFirst(), columns: columns, id: .generate(), to: held, checked: board, recording: nil)
+            try append(
+                first, then: imports.dropFirst(), columns: columns, id: .generate(), to: target, in: held, checked: board,
+                recording: nil)
         }
     }
 
-    /// Adds `imports` as the round `id` to the board folder `root` is open on, as `addRound(_:columns:)`
+    /// Adds `imports` as the round `id` to the board folder `root` is open on, as `addRound(_:columns:to:)`
     /// adds to the folder at the board's path: the folder is checked the same way from its real name
     /// on, and the board's writer lock is taken through `root`, which stays open. A board that already
-    /// holds a round of id `id` is left as it is, its images not imported again: that round is given
-    /// back, with the board as board.json holds it and the thumbnail files written as an add writes them.
-    /// Each image the add stores is recorded in `stored`, when given, as `ImageImport.publish` records it.
+    /// holds a round of id `id`, on any sheet, is left as it is, its images not imported again: that
+    /// round is given back, with the board as board.json holds it and the thumbnail files written as an
+    /// add writes them. Each image the add stores is recorded in `stored`, when given, as
+    /// `ImageImport.publish` records it. `check` is given the board as it is when the add begins, and again as
+    /// it is under the lock, before the round is found there or added: what it throws stops the add, which
+    /// then leaves the board and its images as they are. `onAppend` is given the board with the round just before
+    /// it is written, which can still fail; not when the round is found.
     func addRound(
-        _ imports: [ImportRequest], columns: ColumnCount, id: RoundID, in root: Int32, recording stored: PublishedImages?
-    ) throws(TackError) -> (board: Board, round: Round, thumbnailFailures: [ThumbnailFailure]) {
+        _ imports: [ImportRequest], columns: ColumnCount, id: RoundID, to target: AddTarget, in root: Int32,
+        recording stored: PublishedImages?, checking check: (Board) throws(TackError) -> Void = { _ in },
+        onAppend: (Board) -> Void = { _ in }
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, round: Round, thumbnailFailures: [ThumbnailFailure]) {
         guard let first = imports.first else { throw .nothingToAdd }
         if let added = try withHeldBoard(root: root, beforeImages: {}, body: { (held, board, _) throws(TackError) in
-            try roundAdded(id, to: held, checked: board)
+            try roundAdded(id, to: held, checked: board, check)
         }) {
             return added
         }
         return try withHeldBoard(root: root) { () throws(TackError) in
             try CheckedSource(first)
         } body: { (held, board, first) throws(TackError) in
-            try append(first, then: imports.dropFirst(), columns: columns, id: id, to: held, checked: board, recording: stored)
+            try append(
+                first, then: imports.dropFirst(), columns: columns, id: id, to: target, in: held, checked: board,
+                recording: stored, checking: check, onAppend: onAppend)
         }
     }
 
-    /// The round of id `id` when `board`, as the board `held` holds was checked, already has it: given
-    /// back with the board as board.json holds it now and the thumbnail files an add writes, once the
-    /// board has passed `checkSupportedVolumes`. Rounds are never removed, so a board checked with the
-    /// round still has it.
+    /// The round of id `id` when `board`, as the board `held` holds was checked, has it and board.json still
+    /// does under the lock: given back as it is there, with the board, and the thumbnail files an add writes,
+    /// once the board has passed `checkSupportedVolumes`. Both boards are given to `check` first.
     private func roundAdded(
-        _ id: RoundID, to held: HeldBoard, checked board: Board
-    ) throws(TackError) -> (board: Board, round: Round, thumbnailFailures: [ThumbnailFailure])? {
-        guard let round = board.rounds.first(where: { $0.id == id }) else { return nil }
+        _ id: RoundID, to held: HeldBoard, checked board: Board, _ check: (Board) throws(TackError) -> Void
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, round: Round, thumbnailFailures: [ThumbnailFailure])? {
+        try check(board)
+        guard board.round(id) != nil else { return nil }
         try checkSupportedVolumes(of: held)
-        let current = try read(in: held.root)
-        return (current, round, held.writeThumbnails(missingThumbnails(of: current, in: held)))
+        let current = try withExclusiveLock(on: held.root) { () throws(TackError) -> Board in
+            let current = try read(in: held.root)
+            try check(current)
+            return current
+        }
+        guard let (sheet, round) = current.round(id) else { return nil }
+        return (current, sheet, round, held.writeThumbnails(missingThumbnails(of: current, in: held)))
     }
 
     /// Refuses a write to the board `held` holds when its folder or its images folder, which can be
@@ -262,22 +306,43 @@ public struct BoardFolder: Sendable {
         try checkSupportedVolume(held.images, board: path)
     }
 
-    /// Stores `first` and `rest` in the board `held` holds, appends them as the round `id`, and
-    /// writes the missing thumbnail files, as `addRound(_:columns:)` says; `checked` is the board as
-    /// its board.json was checked. Each image stored is recorded in `stored`, when given.
+    /// Stores `first` and `rest` in the board `held` holds, appends them as the round `id` to the sheet
+    /// `target` means, and writes the missing thumbnail files, as `addRound(_:columns:to:)` says; `checked`
+    /// is the board as its board.json was checked. Each image stored is recorded in `stored`, when given. The
+    /// board read under the lock is given to `check` first, and the one to write to `onAppend`.
     private func append(
-        _ first: CheckedSource, then rest: ArraySlice<ImportRequest>, columns: ColumnCount, id: RoundID, to held: HeldBoard,
-        checked: Board, recording stored: PublishedImages?
-    ) throws(TackError) -> (board: Board, round: Round, thumbnailFailures: [ThumbnailFailure]) {
+        _ first: CheckedSource, then rest: ArraySlice<ImportRequest>, columns: ColumnCount, id: RoundID, to target: AddTarget,
+        in held: HeldBoard, checked: Board, recording stored: PublishedImages?,
+        checking check: (Board) throws(TackError) -> Void = { _ in }, onAppend: (Board) -> Void = { _ in }
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, round: Round, thumbnailFailures: [ThumbnailFailure]) {
+        let chosen = try checked.sheet(for: target, at: path)
+        // The sheet a name chose stays the one chosen, whatever the names are once the lock is taken.
+        let target = if case .sheet(.named) = target { AddTarget.sheet(.id(chosen.id)) } else { target }
         try checkSupportedVolumes(of: held)
         let staged = try ImageImport.stage(first, then: rest, in: held.images, at: imagesFolder)
         // A board at the last revision when the add checked it gets no new image names. One that
         // reaches it before the lock is taken refuses the round below, which removes them again.
-        guard checked.revision < .last else {
+        do throws(TackError) {
+            try checkRevisions(after: checked)
+        } catch {
             ImageImport.discard(staged, in: held.images)
-            throw .revisionExhausted(board: path)
+            throw error
         }
-        try ImageImport.publish(staged, in: held.images, at: imagesFolder, recording: stored)
+        do throws(TackError) {
+            try ImageImport.publish(staged, in: held.images, at: imagesFolder, recording: stored)
+        } catch {
+            // Without the lock, or a board.json that reads, the images stored stay, unnamed.
+            let notRemoved = try? withExclusiveLock(on: held.root) { () throws(TackError) -> TackError? in
+                let current = try read(in: held.root)
+                do throws(TackError) {
+                    try removeUnnamed(staged, of: current, in: held, after: error)
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+            throw notRemoved ?? error
+        }
         let panels = staged.map { image in
             Panel(id: .generate(), label: image.label, image: image.ref, size: image.size)
         }
@@ -285,41 +350,83 @@ public struct BoardFolder: Sendable {
         let appended = Round(id: id, columns: columns, panels: panels)!
         // Read again under the lock: other writers may have appended rounds since the board was checked,
         // and a round of this id is not added twice.
-        var existing: Round?
-        let board = try rewriteBoard(in: held.root) { current throws(TackError) -> Board? in
-            if let round = current.rounds.first(where: { $0.id == id }) {
-                existing = round
-                return nil
+        let board: Board
+        do {
+            // The copies of images stored already, kept until the round is on the board or refused.
+            defer { ImageImport.discard(staged, in: held.images) }
+            board = try rewriteBoard(in: held.root) { current throws(TackError) -> Board? in
+                do throws(TackError) {
+                    try check(current)
+                    guard current.round(id) == nil else { return nil }
+                    try checkRevisions(after: current)
+                    let sheet = try current.sheet(for: target, at: path)
+                    let extended = sheet.appending(appended)
+                    try checkLayout(of: extended, in: current)
+                    try checkImagesFolder(of: held)
+                    try ImageImport.restore(staged, in: held.images, at: imagesFolder, recording: stored)
+                    let next = current.putting(extended)
+                    onAppend(next)
+                    return next
+                } catch {
+                    try removeUnnamed(staged, of: current, in: held, after: error)
+                    throw error
+                }
             }
-            guard current.revision < .last else {
-                try removeUnnamed(staged, of: current, in: held, after: .revisionExhausted(board: path))
-                throw .revisionExhausted(board: path)
-            }
-            // The images went to the folder held.images is open on; another folder at images/ by
-            // now lacks them, and board.json would name images its images folder does not hold.
-            var stored = stat(), atName = stat()
-            guard fstat(held.images, &stored) == 0, fstatat(held.root, "images", &atName, AT_SYMLINK_NOFOLLOW) == 0 else {
-                throw .io(operation: "write", path: boardFile, errno: errno)
-            }
-            guard FileID(stored) == FileID(atName) else { throw .io(operation: "write", path: boardFile, errno: ENOENT) }
-            return current.appending(appended)
         }
-        return (board, existing ?? appended, held.writeThumbnails(missingThumbnails(of: board, in: held)))
+        guard let (sheet, round) = board.round(id) else { preconditionFailure("the board \(path) lacks the round \(id) just added") }
+        return (board, sheet, round, held.writeThumbnails(missingThumbnails(of: board, in: held)))
+    }
+
+    private func checkLayout(of sheet: BoardSheet, in board: Board) throws(TackError) -> Void {
+        let index = board.sheets.firstIndex { $0.id == sheet.id } ?? board.sheets.count
+        try sheet.checkLayout(source: boardFile, at: ".sheets[\(index)].rounds")
+    }
+
+    /// Refuses the write after `board`, whatever it changes: at `Revision.last`, or when it would leave too few revisions for
+    /// waiters to claim each batch of comments that is queued.
+    private func checkRevisions(after board: Board) throws(TackError) {
+        guard board.revision < .last else { throw .revisionExhausted(board: path) }
+        try checkRevisions(of: board.comments, at: board.revision.next)
+    }
+
+    private func checkRevisions(of comments: Comments, at revision: Revision) throws(TackError) {
+        do throws(CommentRefusal) {
+            try comments.checkRevision(revision)
+        } catch {
+            throw .comments(error, board: path)
+        }
+    }
+
+    /// Refuses `next`, to be written after `board`, when it lacks a picture that a comment not sent yet is on. The error names the
+    /// first such picture in reading order.
+    private func checkOpenComments(of next: Board, after board: Board) throws(TackError) {
+        let stranded = next.comments.openPanels.subtracting(next.panels.map(\.id))
+        guard let first = board.panels.first(where: { stranded.contains($0.id) }) else { return }
+        throw .openComments(id: first.id, board: path)
+    }
+
+    /// Refuses to name in board.json images looked for in the folder `held.images` is open on when another folder is at
+    /// images/ by now: that one may lack them.
+    private func checkImagesFolder(of held: HeldBoard) throws(TackError) {
+        var opened = stat(), atName = stat()
+        guard fstat(held.images, &opened) == 0, fstatat(held.root, "images", &atName, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw .io(operation: "write", path: boardFile, errno: errno)
+        }
+        guard FileID(opened) == FileID(atName) else { throw .io(operation: "write", path: boardFile, errno: ENOENT) }
     }
 
     /// Removes each of `staged` that this add stored and `board`, read under the lock, does not name,
     /// from the images folder `held` holds: an image is this add's while the entry at its digest's name
-    /// is the copy it renamed there. Called only for a board at `Revision.last`, on which no round can
-    /// land, so no other add can name such an image later. Fails with `error` and the image's path
-    /// when a removal fails. The check narrows the time in which a change at the name goes unseen; it
-    /// does not close it.
+    /// is the copy it renamed there. Another add that found the image there and waits for the lock kept
+    /// its own copy, and stores it again before it names it, as `ImageImport.restore` does. Fails with
+    /// `error` and the image's path when a removal fails. The check narrows the time in which a change at
+    /// the name goes unseen; it does not close it.
     private func removeUnnamed(_ staged: [StagedImage], of board: Board, in held: HeldBoard, after error: TackError) throws(TackError) {
-        let named = Set(board.rounds.flatMap(\.panels).map(\.image))
+        let named = Set(board.images)
         for image in staged where !named.contains(image.ref) {
-            let name = "\(image.ref.digest).\(image.ref.fileExtension)"
-            guard checkEntry(name, in: held.images, against: image.id) == .made else { continue }
-            guard unlinkat(held.images, name, 0) == 0 else {
-                throw .temporaryNotRemoved(error: error, temporary: imagesFolder.appending(path: name).filePath, errno: errno)
+            guard checkEntry(image.name, in: held.images, against: image.id) == .made else { continue }
+            guard unlinkat(held.images, image.name, 0) == 0 else {
+                throw .temporaryNotRemoved(error: error, temporary: imagesFolder.appending(path: image.name).filePath, errno: errno)
             }
         }
     }
@@ -329,23 +436,285 @@ public struct BoardFolder: Sendable {
     /// the first panel naming a digest writes it.
     private func missingThumbnails(of board: Board, in held: HeldBoard) -> [(ref: ImageRef, size: PixelSize)] {
         var seen: Set<ImageDigest> = []
-        return board.rounds.flatMap(\.panels)
+        return board.panels
             .filter { seen.insert($0.image.digest).inserted && !held.hasValidThumbnail(of: $0.image, size: $0.size) }
             .map { ($0.image, $0.size) }
     }
 
     /// Applies `batch` to the board as one transaction, in the folder at the board's path when the
-    /// mark starts, as `addRound` does: under the lock, on board.json as other writers left it. A
-    /// batch refused at any op writes nothing. Returns the board written and each op's id, in op order.
-    public func mark(_ batch: MarkBatch) throws(TackError) -> (board: Board, ids: [MarkID]) {
+    /// mark starts, as `addRound` does: under the lock, on board.json as other writers left it, to the
+    /// sheet `target` means there. A batch refused at any op writes nothing. Returns the board written,
+    /// that sheet, and each op's id, in op order.
+    public func mark(
+        _ batch: MarkBatch, on target: SheetTarget = .only
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, ids: [MarkID]) {
         try withHeldBoard { held, _ throws(TackError) in
-            var ids: [MarkID] = []
-            let board = try rewriteBoard(in: held.root) { board throws(TackError) in
-                let applied = try batch.apply(to: board, at: path)
-                ids = applied.ids
-                return applied.board
+            var applied: (board: Board, sheet: BoardSheet, ids: [MarkID])?
+            _ = try rewriteBoard(in: held.root) { board throws(TackError) in
+                let next = try batch.apply(to: board, on: target, at: path)
+                applied = next
+                return next.board
             }
-            return (board, ids)
+            guard let applied else { preconditionFailure("the board \(path) was written without its marks") }
+            return applied
+        }
+    }
+
+    /// Applies `batch` to the pictures and rounds of the board as one transaction, as `mark` applies one to its marks. A batch
+    /// that leaves every sheet as it was writes nothing. Returns the board as it is then, the sheet `target` means, and what
+    /// each op did, in op order.
+    public func edit(
+        _ batch: EditBatch, on target: SheetTarget = .only
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, results: [EditResult]) {
+        try withHeldBoard { held, _ throws(TackError) in
+            var applied: (board: Board?, sheet: SheetID, results: [EditResult])?
+            let board = try rewriteBoard(in: held.root) { board throws(TackError) -> Board? in
+                let next = try batch.apply(to: board, on: target, at: path)
+                applied = next
+                return next.board
+            }
+            guard let applied else { preconditionFailure("the board \(path) was read without its edits") }
+            return (board, try board.sheet(.id(applied.sheet), at: path), applied.results)
+        }
+    }
+
+    /// Makes an empty sheet after the board's others as one transaction, in the folder at the board's path when it
+    /// starts, as `mark` does. Its name is `name`, or without one `Board.nextFreeSheetName` as the board is under the
+    /// lock. Fails with duplicate-sheet when a sheet has `name` by then, and with revision-exhausted for a board at
+    /// `Revision.last`, and then writes nothing. Given `shown`, the folder the caller means, another one at the board's
+    /// path fails it with board-not-found first. Returns the board written and that sheet.
+    public func createSheet(
+        named name: SheetName? = nil, in shown: FileID? = nil
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet) {
+        try withHeldBoard { held, _ throws(TackError) in
+            _ = try held.identity(expecting: shown)
+            let board = try rewriteBoard(in: held.root) { board throws(TackError) in
+                let made = try board.sheet(for: .newSheet(name ?? board.nextFreeSheetName), at: path)
+                guard board.revision < .last else { throw .revisionExhausted(board: path) }
+                return board.putting(made)
+            }
+            // A sheet the board did not have goes after the others.
+            return (board, board.sheets[board.sheets.count - 1])
+        }
+    }
+
+    /// Gives the sheet `id` the name `name` as one transaction, in the folder at the board's path when it starts, as
+    /// `mark` does. `from` is the name the sheet had when the rename was begun: whatever else changed on the board since
+    /// stays and does not stand in the rename's way. Under the lock, fails with sheet-not-found when the board has no
+    /// such sheet, with sheet-renamed when its name is no longer `from`, with duplicate-sheet when another sheet has
+    /// `name`, and with revision-exhausted for a board at `Revision.last`, and then writes nothing. A sheet that has the
+    /// name already keeps it, and nothing is written. Every board's first sheet can have the same id and name: given
+    /// `shown`, the folder the caller means, another one at the board's path fails it with board-not-found first. Returns
+    /// the board as it is then, and that sheet.
+    public func renameSheet(
+        _ id: SheetID, from: SheetName, to name: SheetName, in shown: FileID? = nil
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet) {
+        try withHeldBoard { held, _ throws(TackError) in
+            _ = try held.identity(expecting: shown)
+            let board = try rewriteBoard(in: held.root) { board throws(TackError) -> Board? in
+                let sheet = try board.sheet(.id(id), at: path)
+                guard sheet.name == from else { throw .sheetRenamed(from: from, found: sheet.name, board: path) }
+                guard name != from else { return nil }
+                guard !board.sheets.contains(where: { $0.name == name }) else { throw .duplicateSheet(name, board: path) }
+                guard board.revision < .last else { throw .revisionExhausted(board: path) }
+                return board.putting(sheet.renamed(name))
+            }
+            return (board, try board.sheet(.id(id), at: path))
+        }
+    }
+
+    /// Makes `change` as one transaction, in the folder at the board's path when it starts, as `mark` does. Whatever else
+    /// changed on the board since the change was begun stays and does not stand in its way. Under the lock, fails with
+    /// sheet-not-found, panel-not-found or round-not-found when the board does not have the sheet, or the sheet what is
+    /// labelled, with label-changed when that has another label than `change.from`, and with revision-exhausted for a board
+    /// at `Revision.last`, and then writes nothing. Nothing is written either when the label is to stay as it is. Given
+    /// `shown`, the folder the caller means, another one at the board's path fails it with board-not-found first. Returns
+    /// the board as it is then.
+    public func relabel(_ change: LabelChange, in shown: FileID? = nil) throws(TackError) -> Board {
+        try withHeldBoard { held, _ throws(TackError) in
+            _ = try held.identity(expecting: shown)
+            return try rewriteBoard(in: held.root) { board throws(TackError) -> Board? in
+                let sheet = try board.sheet(.id(change.sheet), at: path)
+                let place = board.place(of: sheet, at: path)
+                guard sheet.has(change.object) else {
+                    switch change.object {
+                    case .picture(let id): throw .panelNotFound(id: id, place: place)
+                    case .round(let id): throw .roundNotFound(id: id, place: place)
+                    }
+                }
+                guard sheet.label(of: change.object) == change.from else { throw .labelChanged(change.object, place: place) }
+                guard change.to != change.from else { return nil }
+                guard board.revision < .last else { throw .revisionExhausted(board: path) }
+                return board.putting(sheet.labelling(change.object, change.to))
+            }
+        }
+    }
+
+    /// Makes `change` as one transaction, in the folder at the board's path when it starts, as `relabel` makes a label's:
+    /// whatever else changed on the board since stays. Under the lock, fails with sheet-not-found when the board does not
+    /// have the sheet, and with pictures-changed when the pieces are not there as they were to come off, or when what was on
+    /// either side of them is not there to put them back, or one of their ids is on the board already. Pieces are put back
+    /// only while the board holds the image of each, read again and compared with its name: image-altered otherwise. Pieces
+    /// that move are checked both where they come off and where they go on, and are on the board all the while. Pieces come off
+    /// and go back with their Open comments, each as it was and under its own number: comment-changed otherwise. With another one
+    /// not sent yet they do not come off: open-comments. A round gets other columns only while it has the ones it had and the
+    /// same pictures in the same order: order-changed otherwise. No image is removed with its picture. A comment is put back,
+    /// taken off or reworded as `restoreComment`, `removeComment` and `changeComment` have it. Another board at the path than
+    /// `shown` fails it with board-not-found first. A change refused writes nothing. Returns the board as it is then.
+    public func make(_ change: BoardChange, in shown: FileID? = nil) throws(TackError) -> Board {
+        switch change {
+        case .label(let change): try relabel(change, in: shown)
+        case .taking(let pieces):
+            try rewrite(in: shown) { board, _ throws(TackError) in try taking(pieces, from: board) }
+        case .putting(let pieces):
+            try rewrite(in: shown) { board, held throws(TackError) in
+                let sheet = try board.sheet(.id(pieces.sheet), at: path)
+                guard pieces.isOff(board.sheets), let next = pieces.putBack(on: sheet) else {
+                    throw .picturesChanged(place: board.place(of: sheet, at: path))
+                }
+                try checkImages(of: pieces, in: held)
+                let pictures = CommentTarget.pictures(in: [next])
+                var comments = board.comments
+                for comment in pieces.comments {
+                    comments = try refusing { () throws(CommentRefusal) in
+                        try comments.restoring(comment, in: pictures, after: board.revision)
+                    }
+                }
+                return ([next], comments)
+            }
+        case .moving(let change):
+            try rewriteSheets(in: shown) { board, held throws(TackError) in
+                let sheet = try board.sheet(.id(change.from.sheet), at: path)
+                _ = try board.sheet(.id(change.to.sheet), at: path)
+                guard let next = change.made(on: board) else { throw .picturesChanged(place: board.place(of: sheet, at: path)) }
+                try checkImages(of: change.to, in: held)
+                return next
+            }
+        case .columns(let change):
+            try rewriteSheets(in: shown) { board, _ throws(TackError) in
+                let sheet = try board.sheet(.id(change.sheet), at: path)
+                guard let next = change.made(on: sheet) else { throw .orderChanged(place: board.place(of: sheet, at: path)) }
+                return [next]
+            }
+        case .comment(let change): try make(change, in: shown)
+        case .picture(let change): try make(change, in: shown) { _ in }
+        case .mark(let change): try makeMark(change, in: shown, isHistory: true) { _ in }
+        }
+    }
+
+    /// Rechecks the pictures under the folder lock. Gives the caller the reversible fields
+    /// once the whole sheet fits and the revision can advance.
+    public func make(
+        _ request: PictureChange, in shown: FileID?, onMaking: (PictureChange) -> Void
+    ) throws(TackError) -> Board {
+        try rewrite(in: shown, confirmPath: true, onMaking: { onMaking(request.recorded) }) { board, _ throws(TackError) in
+            let sheet = try board.sheet(.id(request.sheet), at: path)
+            guard let next = request.made(on: sheet) else {
+                throw .editConflict(place: board.place(of: sheet, at: path))
+            }
+            return ([next], board.comments)
+        }
+    }
+
+    /// Writes one mark and gives the caller the change with the neighbours and extent it had under the lock.
+    /// Only a fresh stroke takes a new place. A history insertion has its own place and id.
+    public func makeMark(
+        _ request: MarkChange, in shown: FileID?, isHistory: Bool, onMaking: (MarkChange) -> Void
+    ) throws(TackError) -> Board {
+        try rewriteSheets(in: shown, confirmPath: true) { board, _ throws(TackError) in
+            let sheet = try board.sheet(.id(request.sheet), at: path)
+            let place = board.place(of: sheet, at: path)
+            let change = isHistory ? request.historical : (request.from == nil ? request.adding(on: board, to: sheet) : request)
+            guard let change, let next = change.made(on: board) else { throw .picturesChanged(place: place) }
+            // An insertion can itself restore the room the mark needs.
+            try change.to?.check(on: next, at: place, comesBack: isHistory)
+            let made: MarkChange?
+            if change.from == nil {
+                made = MarkChange(from: change.to, to: nil, on: next)?.reversed
+            } else {
+                made = MarkChange(from: change.from, to: change.to, on: sheet)
+            }
+            guard let made else { throw .picturesChanged(place: place) }
+            onMaking(made.historical)
+            return [next]
+        }
+    }
+
+    /// The sheet of `pieces` without them, and the comments of `board` without theirs.
+    private func taking(_ pieces: SheetPieces, from board: Board) throws(TackError) -> ([BoardSheet], Comments) {
+        let sheet = try board.sheet(.id(pieces.sheet), at: path)
+        guard let left = pieces.taken(from: sheet) else { throw .picturesChanged(place: board.place(of: sheet, at: path)) }
+        let pictures = CommentTarget.pictures(in: [sheet])
+        var comments = board.comments
+        for comment in pieces.comments {
+            comments = try refusing { () throws(CommentRefusal) in
+                try comments.removing(comment, in: pictures, after: board.revision)
+            }
+        }
+        return ([left], comments)
+    }
+
+    /// Checks that the board holds the image of each of `pieces`, its bytes read again.
+    private func checkImages(of pieces: SheetPieces, in held: HeldBoard) throws(TackError) {
+        try checkImagesFolder(of: held)
+        for image in pieces.images { try ImageImport.check(image, in: held.images, at: imagesFolder) }
+    }
+
+    /// Takes `pieces` off the board with their Open comments, as the person saw them, as one transaction, whatever is on either
+    /// side of them by now: `onTaking` is given them with that, just before the board is written, which can still fail. Under the
+    /// lock, fails with pictures-changed when one of them is gone or changed or a mark was put on one since, and, unless
+    /// `isConfirmed`, when they need a question by now. Fails, also when `isConfirmed`, with comment-changed when one of the
+    /// comments is gone or changed, and with open-comments when there is another one not sent yet. The rest is as `make` has it.
+    public func delete(
+        _ pieces: SheetPieces, isConfirmed: Bool, in shown: FileID? = nil, onTaking: (SheetPieces) -> Void = { _ in }
+    ) throws(TackError) -> Board {
+        try rewrite(in: shown) { board, _ throws(TackError) in
+            let sheet = try board.sheet(.id(pieces.sheet), at: path)
+            guard let now = pieces.again(on: sheet), now.holdTheSame(as: pieces), isConfirmed || !now.needQuestion(on: sheet)
+            else { throw .picturesChanged(place: board.place(of: sheet, at: path)) }
+            onTaking(now)
+            return try taking(now, from: board)
+        }
+    }
+
+    /// Makes `move` as one transaction, whatever else changed on the board since the person saw it: one revision, also when it
+    /// goes to another sheet. `onMoving` is given it as it is made, just before the board is written, which can still fail.
+    /// Under the lock it is refused as `SheetMove.again` has it. The rest is as `make` has it, but for the images, which are not
+    /// read.
+    public func move(
+        _ move: SheetMove, in shown: FileID? = nil, onMoving: (SheetMove) -> Void = { _ in }
+    ) throws(TackError) -> Board {
+        try rewriteSheets(in: shown) { board, _ throws(TackError) in
+            let move = try move.again(on: board, at: path)
+            onMoving(move)
+            return move.sheets
+        }
+    }
+
+    /// Writes the sheets `change` gives in the places of the board's of the same ids, as one transaction.
+    private func rewriteSheets(
+        in shown: FileID?, confirmPath: Bool = false, _ change: (Board, HeldBoard) throws(TackError) -> [BoardSheet]
+    ) throws(TackError) -> Board {
+        try rewrite(in: shown, confirmPath: confirmPath) { board, held throws(TackError) in
+            (try change(board, held), board.comments)
+        }
+    }
+
+    /// Writes the sheets `change` gives as `rewriteSheets` does, and the comments it gives in place of the board's, as one
+    /// transaction.
+    private func rewrite(
+        in shown: FileID?, confirmPath: Bool = false, onMaking: () -> Void = {},
+        _ change: (Board, HeldBoard) throws(TackError) -> ([BoardSheet], Comments)
+    ) throws(TackError) -> Board {
+        try withHeldBoard { held, _ throws(TackError) in
+            let folder = try held.identity(expecting: shown)
+            return try rewriteBoard(in: held.root, ifStill: confirmPath ? folder : nil) { board throws(TackError) -> Board? in
+                let (sheets, comments) = try change(board, held)
+                guard board.revision < .last else { throw .revisionExhausted(board: path) }
+                for sheet in sheets { try checkLayout(of: sheet, in: board) }
+                onMaking()
+                return board.putting(sheets, with: comments)
+            }
         }
     }
 
@@ -437,19 +806,32 @@ public struct BoardFolder: Sendable {
     }
 
     /// Holding the exclusive lock on the board folder `root` is open on, reads its board.json again,
-    /// makes the next board from it with `change`, and replaces board.json with that board: what an add
-    /// and a mark write through. `change` runs after that read and before the next board is staged; nil
-    /// from it writes nothing. Returns the board written, or the board read when `change` gives nil;
-    /// `change` failing writes nothing.
-    func rewriteBoard(in root: Int32, _ change: (Board) throws(TackError) -> Board?) throws(TackError) -> Board {
+    /// makes the next board from it with `change`, and replaces board.json with that board: what an add,
+    /// a mark, a sheet made, a rename, a label and a comment write through. `change` runs after that read and before
+    /// the next board is staged; nil from it writes nothing. A board that leaves too few revisions for the batches of
+    /// comments queued on it, or that lacks a picture with a comment not sent, is refused. Returns the board written, or the
+    /// board read when `change` gives nil; `change` failing writes nothing.
+    func rewriteBoard(
+        in root: Int32, ifStill original: FileID? = nil, _ change: (Board) throws(TackError) -> Board?
+    ) throws(TackError) -> Board {
         try withExclusiveLock(on: root) { () throws(TackError) -> Board in
-            let manifest = try readManifest(in: root)
-            let current = try BoardFile.parse(manifest.bytes, file: boardFile)
-            guard let next = try change(current) else { return current }
-            let staged = try stageBoardFile(in: root, contents: BoardFile.encode(next), replacing: manifest)
-            try publishBoardFile(staged, in: root)
-            return next
+            try rewriteLockedBoard(in: root, ifStill: original, change)
         }
+    }
+
+    /// As `rewriteBoard(in:ifStill:_:)`, for a caller that holds the lock. Given `original`, fails with board-not-found, with nothing
+    /// written, when the board's path does not lead to that folder right before board.json is replaced.
+    func rewriteLockedBoard(
+        in root: Int32, ifStill original: FileID? = nil, _ change: (Board) throws(TackError) -> Board?
+    ) throws(TackError) -> Board {
+        let manifest = try readManifest(in: root)
+        let current = try BoardFile.parse(manifest.bytes, file: boardFile)
+        guard let next = try change(current) else { return current }
+        try checkRevisions(of: next.comments, at: next.revision)
+        try checkOpenComments(of: next, after: current)
+        let staged = try stageBoardFile(in: root, contents: BoardFile.encode(next), replacing: manifest)
+        try publishBoardFile(staged, in: root, ifStill: original)
+        return next
     }
 
     /// Runs `body` holding an exclusive flock on the board folder itself, so writers read, change and
@@ -493,8 +875,9 @@ public struct BoardFolder: Sendable {
     /// staged board was made from, holding the bytes read then. Another entry at the temporary's name
     /// is left where it is, and a board.json replaced or changed since that read is left as it is with
     /// the staged file removed: either way the write fails with `replaced`. A board.json gone or
-    /// unreadable fails it with the system error. Failures name board.json, or the folder for its flush.
-    func publishBoardFile(_ temporary: StagedBoardFile, in root: Int32) throws(TackError) {
+    /// unreadable fails it with the system error. Failures name board.json, or the folder for its flush. Given `original`, a
+    /// board's path that does not lead to that folder removes the staged file too, and fails as `FileID.confirmBoard(at:)` does.
+    func publishBoardFile(_ temporary: StagedBoardFile, in root: Int32, ifStill original: FileID? = nil) throws(TackError) {
         // The checks narrow the time in which another process's change goes unseen; a change between
         // the last of them and the rename is still published over.
         switch checkEntry(temporary.name, in: root, against: temporary.id) {
@@ -513,6 +896,12 @@ public struct BoardFolder: Sendable {
         guard current.id == temporary.replacing.id, current.bytes == temporary.replacing.bytes else {
             removeStaged(temporary, in: root)
             throw .replaced(operation: "write", path: boardFile)
+        }
+        do throws(TackError) {
+            try original?.confirmBoard(at: path)
+        } catch {
+            removeStaged(temporary, in: root)
+            throw error
         }
         guard renameat(root, temporary.name, root, "board.json") == 0 else {
             let failure = errno

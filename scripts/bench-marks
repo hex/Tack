@@ -692,7 +692,7 @@ read_fixture_files() {
     for board in corner corner-control dense dense-control; do
         [ ! -L "$fixtures/$board.tack" ] && [ ! -L "$fixtures/$board.tack/images" ] ||
             { fixture_fault="FIXTURES/$board.tack or its images folder is a link"; return 1; }
-        images=$("$jq" -r '[.rounds[].panels[].image] | unique | .[]' "$fixtures/$board.tack/board.json") ||
+        images=$("$jq" -r '[(.sheets // [.])[].rounds[].panels[].image] | unique | .[]' "$fixtures/$board.tack/board.json") ||
             { fixture_fault="cannot read the images FIXTURES/$board.tack/board.json names"; return 1; }
         while IFS= read -r image; do
             [ -n "$image" ] || continue

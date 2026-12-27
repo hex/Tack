@@ -7,8 +7,8 @@ func addAndListRefuseABoardTheyCannotRead() throws {
     try writeImage(folder.path("a.png"), width: 3, height: 3)
     let boardFile = folder.path("b.tack/board.json")
     let contents: [(json: String, code: String, message: String)] = [
-        (#"{"format": 3, "revision": 7, "pages": []}"#,
-         "unsupported-format", "\(boardFile) has format 3; this version of Tack reads format 2 only"),
+        (#"{"format": 4, "revision": 7, "pages": []}"#,
+         "unsupported-format", "\(boardFile) has format 4; this version of Tack reads formats 2 and 3 only"),
         (#"{"format": 2, "revision": 1, "rounds": [{"id": "r-00000000-0000-4000-8000-000000000001", "columns": 0, "panels": []}], "marks": []}"#,
          "malformed-board", "\(boardFile) at .rounds[0].columns: expected a whole number of at least 1, found 0"),
     ]

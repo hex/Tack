@@ -57,6 +57,54 @@ func fitCentresTheBoard() {
     expectClose(Camera.fitting(SceneRect(x: 0, y: 0, width: 0, height: 0), in: retina), scale: 1, offset: (800, 600))
 }
 
+/// Where a board of 200 x 148 pixels, one image and its label band, fits in a view of 1000 x 700 points under a title row.
+private struct FitUnderRow {
+    let row: Double
+    /// Points per scene pixel.
+    let scale: Double
+    let left: Double
+    let top: Double
+    let right: Double
+    /// Where an empty board has its origin: in the middle of what the row leaves free.
+    let emptyY: Double
+}
+
+@Test("Zoom to Fit puts the board, labels included, below the title row with a 20 point margin and uses the rest of the view, on any screen; with no row it uses all of it", arguments: [
+    // 700 - 52 - 2 x 20 = 608 points for 148 pixels, and 100 pixels on each side of x = 500.
+    FitUnderRow(row: 52, scale: 4.108108108108108, left: 89.1891891891892, top: 72, right: 910.8108108108108, emptyY: 376),
+    // The names alone: 620 points.
+    FitUnderRow(row: 40, scale: 4.1891891891891895, left: 81.08108108108107, top: 60, right: 918.918918918919, emptyY: 370),
+    // 660 points.
+    FitUnderRow(row: 0, scale: 4.45945945945946, left: 54.05405405405406, top: 20, right: 945.945945945946, emptyY: 350),
+], [1.0, 2.0])
+fileprivate func fitStaysBelowTheTitleRow(expected: FitUnderRow, backingScale: Double) {
+    let view = Viewport(size: ViewSize(width: 1000, height: 700), backingScale: backingScale, coveredTop: expected.row)
+    let camera = Camera.fitting(SceneRect(x: 0, y: 0, width: 200, height: 148), in: view)
+    #expect(abs(camera.scale - expected.scale * backingScale) < 1e-9)
+    let (topLeft, bottomRight) = (camera.viewPoint(of: ScenePoint(x: 0, y: 0), in: view), camera.viewPoint(of: ScenePoint(x: 200, y: 148), in: view))
+    #expect(abs(topLeft.x - expected.left) < 1e-9)
+    #expect(abs(topLeft.y - expected.top) < 1e-9)
+    #expect(abs(bottomRight.x - expected.right) < 1e-9)
+    #expect(abs(bottomRight.y - 680) < 1e-9)
+    let empty = Camera.fitting(SceneRect(x: 0, y: 0, width: 0, height: 0), in: view)
+    #expect(empty.viewPoint(of: ScenePoint(x: 0, y: 0), in: view) == ViewPoint(x: 500, y: expected.emptyY))
+}
+
+@Test("Zoom to Fit puts the board right of what lies over the view's left side with a 20 point margin, on any screen, and with nothing there it uses the whole width; the view's centre is the same with both", arguments: [1.0, 2.0])
+func fitStaysBesideTheLeftSide(backingScale: Double) {
+    // 1000 - 132 - 2 x 20 = 828 points for 1000 pixels, and 960 with nothing at the left.
+    for (covered, left, emptyX) in [(132.0, 152.0, 566.0), (0, 20, 500)] {
+        let view = Viewport(
+            size: ViewSize(width: 1000, height: 700), backingScale: backingScale, coveredTop: 40, coveredLeft: covered)
+        let camera = Camera.fitting(SceneRect(x: 0, y: 0, width: 1000, height: 100), in: view)
+        #expect(abs(camera.viewPoint(of: ScenePoint(x: 0, y: 50), in: view).x - left) < 1e-9)
+        #expect(abs(camera.viewPoint(of: ScenePoint(x: 1000, y: 50), in: view).x - 980) < 1e-9)
+        let empty = Camera.fitting(SceneRect(x: 0, y: 0, width: 0, height: 0), in: view)
+        #expect(empty.viewPoint(of: ScenePoint(x: 0, y: 0), in: view) == ViewPoint(x: emptyX, y: 370))
+        #expect(view.center == ViewPoint(x: 500, y: 350))
+    }
+}
+
 @Test("Actual Size draws one image pixel per device pixel at backing scale 2, keeping the centre")
 func actualSizeIsOneImagePixelPerDevicePixel() {
     // The view's centre is device point (800, 600), scene point ((800 - 100) / 0.25, (600 - 50) / 0.25) = (2800, 2200).

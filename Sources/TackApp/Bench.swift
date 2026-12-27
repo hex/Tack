@@ -291,12 +291,12 @@ final class BenchSession {
     /// b holds every image and label back until its path starts.
     var holdsLoads: Bool { scenario == .coldPan && pathStart == nil }
 
-    /// Called when `window` takes a board to show. In b and c, window 1's board before its path starts
+    /// Called when `window` takes a sheet of a board to show. In b and c, window 1's board before its path starts
     /// sets the policy its marks play: a full run on a board without marks is the control, and a coarse
     /// run on one ends as a path that cannot start does, as does a board without marks taken after
     /// `<log>.overlay-ready-1` was written.
-    func accepted(_ snapshot: BoardSnapshot, window: Int) {
-        guard window == Self.windowMeasured, let choice = selector.policy(marked: !snapshot.board.marks.isEmpty) else { return }
+    func accepted(_ sheet: BoardSheet, of snapshot: BoardSnapshot, window: Int) {
+        guard window == Self.windowMeasured, let choice = selector.policy(marked: !sheet.marks.isEmpty) else { return }
         guard pathStart == nil else {
             invalidate("window 1 took revision \(snapshot.board.revision) of its board during the path")
             return

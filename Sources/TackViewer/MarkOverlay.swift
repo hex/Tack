@@ -194,7 +194,8 @@ public struct MarkDrawPlan<Texture> {
 /// The marks one board's window shows. Each accepted board's marks become a generation, painted as
 /// tiles off the main thread into `Pixels`, which a frame uploads as a `Texture`. A generation is
 /// displayed once a frame holds every tile it needs of it; until then the one before it stays, unless
-/// the board's panels moved or its folder changed, which leaves no marks shown meanwhile.
+/// its folder or the sheet shown changed, or the board's panels moved and no frame has their ink go along,
+/// which leaves no marks shown meanwhile.
 ///
 /// As the camera moves, each cell a frame needs draws one tile: its own once ready, else the nearest
 /// coarser tile of the displayed generation that holds it, else those of its four cells one scale
@@ -224,8 +225,8 @@ public struct MarkOverlay<Pixels, Texture> {
         var lastNeeded: Int
     }
 
-    /// The board accepted last, the folder it was read from, and its generation.
-    private var accepted: (board: Board, folderID: FolderID, generation: MarkGeneration)?
+    /// The sheet accepted last, its rounds, the folder they were read from, and their generation.
+    private var accepted: (sheet: SheetID, rounds: [Round], folderID: FileID, generation: MarkGeneration)?
     /// The generation drawn now; nil before the first is ready, and after the panels move.
     public private(set) var displayed: MarkGeneration?
     /// The generation accepted last while its tiles are made; nil once it is displayed.
@@ -254,29 +255,37 @@ public struct MarkOverlay<Pixels, Texture> {
 
     public init() {}
 
-    /// Takes the board the window shows now, which `BoardStatus` asks to fit when `fit` is set, and
-    /// returns what its canvas must do: the board from the folder accepted last with the same rounds,
-    /// each label the same bytes, changes only the marks. A board with no marks is displayed at once.
-    public mutating func accept(_ snapshot: BoardSnapshot, fit: Bool) -> ShowAction {
+    /// Takes `sheet` of `snapshot`'s board, the one the window shows now, which `BoardStatus` asks to fit when
+    /// `fit` is set, and returns what its canvas must do: the sheet accepted last, from the same folder, with the same
+    /// rounds, each label the same bytes, and as large, changes only the marks unless it is to be fitted. A sheet with no
+    /// marks is displayed at once. What `hidden` has of them is not painted: something else shows in their places. With `movingInk`
+    /// the marks displayed stay until the next ones are ready also when the panels of the sheet moved, for frames that draw them
+    /// through `MovedInk`.
+    public mutating func accept(
+        _ sheet: BoardSheet, of snapshot: BoardSnapshot, fit: Bool, hiding hidden: Set<MarkID> = [], movingInk: Bool = false
+    ) -> ShowAction {
         let action: ShowAction
-        let layout: BoardLayout
-        if let accepted, accepted.folderID == snapshot.folderID, showTheSame(accepted.board.rounds, snapshot.board.rounds) {
-            precondition(!fit, "a board with the rounds on screen is fitted: revision \(snapshot.board.revision)")
+        var layout = BoardLayout(sheet)
+        let isAcceptedLast = accepted?.folderID == snapshot.folderID && accepted?.sheet == sheet.id
+        if let accepted, isAcceptedLast, !fit, showTheSame(accepted.rounds, sheet.rounds),
+           accepted.generation.layout.bounds == layout.bounds {
             action = .marksOnly
             layout = accepted.generation.layout
         } else {
-            layout = BoardLayout(board: snapshot.board)
             action = .layOut(layout, fit: fit)
         }
         let generation = MarkGeneration(
-            number: nextNumber, revision: snapshot.board.revision, marks: snapshot.board.marks, layout: layout)
+            number: nextNumber, revision: snapshot.board.revision, marks: hidden.isEmpty ? sheet.marks : sheet.marks.filter { !hidden.contains($0.id) },
+            layout: layout)
         nextNumber += 1
-        // Marks drawn for another folder, or for panels since moved, are never drawn over this board.
-        if let accepted, accepted.folderID != snapshot.folderID || !placesMarksAlike(accepted.generation.layout, layout) {
+        // Share the exposed pieces with painting and presses, including the first press before any tiles arrive.
+        if layout.hasPictureEdits && !generation.marks.isEmpty { _ = layout.exposure }
+        // Marks drawn for another folder or sheet are never drawn over this sheet, and those for panels since moved only with those.
+        if let accepted, !isAcceptedLast || !movingInk && !placesMarksAlike(accepted.generation.layout, layout) {
             displayed = nil
             keepTiles(of: nil)
         }
-        accepted = (snapshot.board, snapshot.folderID, generation)
+        accepted = (sheet.id, sheet.rounds, snapshot.folderID, generation)
         // The start's and the target's tiles were the generation's before: the next frame asks for this one's.
         startKeys = []
         targetKeys = []
@@ -505,6 +514,27 @@ public struct MarkOverlay<Pixels, Texture> {
         return ready ? .ready(generation: generation.number, revision: generation.revision) : .waiting
     }
 
+    /// The number of the generation accepted last, which the marks of the sheet are drawn as; nil before the first.
+    public var expected: Int? { accepted?.generation.number }
+
+    /// Whether marks the last frame needs of that generation are still painted or uploaded. False once they all were, for a frame to
+    /// draw them, and once they never are: before a generation is displayed, one tile that cannot be made keeps back all of it.
+    public var isInkComing: Bool {
+        guard let accepted else { return false }
+        let own = needed.filter { $0.generation == accepted.generation.number }
+        // No frame asked for its tiles yet.
+        if own.isEmpty { return pending != nil }
+        var isComing = false
+        for key in own {
+            switch tiles[key]?.state {
+            case .refused?, .failed?: if pending != nil { return false }
+            case .ready?: break
+            case .preparing?, .staged?, .uploading?, nil: isComing = true
+            }
+        }
+        return isComing
+    }
+
     public var hasPendingUploads: Bool {
         tiles.values.contains { if case .staged = $0.state { true } else { false } }
     }
@@ -598,19 +628,25 @@ public struct MarkOverlay<Pixels, Texture> {
 /// Whether `a` and `b` show the same panels, images and labels. A label counts as the same only byte for
 /// byte: strings that compare equal can spell a letter with other code points, which a font may draw
 /// otherwise.
-private func showTheSame(_ a: [Round], _ b: [Round]) -> Bool {
-    a == b && zip(a.flatMap(\.panels), b.flatMap(\.panels)).allSatisfy { first, second in
-        first.label.map { Array($0.utf8) } == second.label.map { Array($0.utf8) }
-    }
+func showTheSame(_ a: [Round], _ b: [Round]) -> Bool {
+    a.elementsEqual(b) { $0.isExactly($1) }
 }
 
-/// Whether marks land in the same places on boards laid out as `a` and `b`: the same panels in the same
-/// order, each image and label band where it was, within the same bounds.
-private func placesMarksAlike(_ a: BoardLayout, _ b: BoardLayout) -> Bool {
-    a.bounds == b.bounds && a.placements.count == b.placements.count
-        && zip(a.placements, b.placements).allSatisfy {
-            $0.panel.id == $1.panel.id && $0.imageFrame == $1.imageFrame && $0.labelFrame == $1.labelFrame
-        }
+/// Whether `a` and `b` look the same, their names aside: as large, with the same panels, images and labels under the same
+/// marks. A note's text counts as the same only byte for byte, as a label does.
+func showTheSame(_ a: BoardSheet, _ b: BoardSheet) -> Bool {
+    showTheSame(a.rounds, b.rounds) && a.marks.elementsEqual(b.marks) { $0.isExactly($1) }
+        && (a.minimumSize == b.minimumSize || BoardLayout(a).bounds == BoardLayout(b).bounds)
+}
+
+/// Whether the same native ink lands on the same visible pixels, including under blank bands.
+func placesMarksAlike(_ a: BoardLayout, _ b: BoardLayout) -> Bool {
+    if a.sharesGeometry(with: b) { return true }
+    guard a.hasFrames(of: b), a.placements.elementsEqual(b.placements, by: { $0.liesAs($1) })
+    else { return false }
+    // With no free placements, reading order is paint order and each rectangle is whole.
+    guard a.hasPictureEdits || b.hasPictureEdits else { return true }
+    return a.paintOrder == b.paintOrder && a.exposure == b.exposure
 }
 
 /// Where `a` and `b` overlap; nil when they share no area.

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where `tack mark` reads its batch.
+/// Where `tack mark` and `tack edit` read their batch.
 public enum MarkInput: Sendable {
     /// The file at this absolute URL.
     case file(URL)
@@ -20,103 +20,33 @@ public struct MarkBatch {
     /// Reads `input` to its end and checks the batch's envelope: an object holding exactly a
     /// revision, a whole number, and ops, a nonempty array.
     public static func read(_ input: MarkInput, boardPath: String? = nil) throws(TackError) -> MarkBatch {
-        switch input {
-        case .file(let url):
-            let path = url.filePath
-            return try MarkBatch(readFile(path), source: path, boardPath: boardPath)
-        case .standardInput:
-            return try MarkBatch(readToEnd(STDIN_FILENO, path: "stdin"), source: "stdin", boardPath: boardPath)
-        }
+        MarkBatch(try BatchEnvelope(reading: input, boardPath: boardPath, origin: Node.Origin.batch))
     }
 
-    private init(_ data: Data, source: String, boardPath: String?) throws(TackError) {
-        // Foundation reads JSON in UTF-16 and UTF-32 too. ASCII text in those holds NUL bytes, which
-        // JSON text in UTF-8 never holds, so a batch with one is refused as not UTF-8.
-        guard !data.contains(0), String(validating: data, as: UTF8.self) != nil else {
-            throw .invalidMarks(source: source, at: ".", problem: "not valid JSON: not UTF-8. Send UTF-8 JSON without zero bytes.")
-        }
-        let root = try Node.document(data, origin: .batch(source))
-        try Self.checkKeys(data, root: root)
-        try root.refuseUnknownKeys(allowed: ["ops", "revision"])
-        let list = boardPath.map(markListCommand) ?? "tack list <board.tack>"
-        guard let revisionNode = try root.optionalField("revision") else {
-            throw root.child("revision", .null).failure("missing", fix: "Run \(list) and copy revision.")
-        }
-        revision = Revision(UInt64(try revisionNode.integer(
-            atLeast: 0, fix: "Use the nonnegative integer revision from \(list).")))
-        let opsNode = try root.field("ops")
-        guard case .array(let elements) = opsNode.value, !elements.isEmpty else {
-            throw opsNode.failure("expected a nonempty array, found \(opsNode.shownForContainer)", fix: "Supply at least one operation in ops.")
-        }
-        ops = try opsNode.elements()
-        self.source = source
+    private init(_ envelope: BatchEnvelope) {
+        source = envelope.source
+        revision = envelope.revision
+        ops = envelope.ops
     }
 
-    /// Foundation checks syntax but folds repeated keys. Walk the original UTF-8 once,
-    /// keeping a separate key set per open object and an element index per open array.
-    private static func checkKeys(_ data: Data, root: Node) throws(TackError) {
-        var stack: [(node: Node, keys: Set<String>, index: Int)] = []
-        var node = root
-        var i = data.startIndex
-        while i < data.endIndex {
-            let start = i
-            let byte = data[i]
-            i += 1
-            switch byte {
-            case 123, 91: // { or [
-                stack.append((node, [], byte == 91 ? 0 : -1))
-                if byte == 91 { node = Node(value: .null, path: node.path + "[0]", origin: root.origin) }
-            case 125, 93: // } or ]
-                node = stack.removeLast().node
-            case 44: // comma
-                let top = stack.count - 1
-                if stack[top].index >= 0 {
-                    stack[top].index += 1
-                    node = Node(value: .null, path: stack[top].node.path + "[\(stack[top].index)]", origin: root.origin)
-                }
-            case 34: // string
-                while data[i] != 34 {
-                    if data[i] == 92 { i += 1 } // skip the escaped byte
-                    i += 1
-                }
-                i += 1
-                let end = i
-                while i < data.endIndex && data[i] <= 32 { i += 1 }
-                guard i < data.endIndex, data[i] == 58 else { continue } // only keys precede a colon
-                let token = data[start..<end]
-                let key = token.contains(92)
-                    ? try Node.document(token, origin: root.origin).string()
-                    : String(decoding: token.dropFirst().dropLast(), as: UTF8.self)
-                let top = stack.count - 1
-                let object = stack[top].node
-                guard stack[top].keys.insert(key).inserted else {
-                    if key.utf8.count > object.displayLimit {
-                        throw object.failure("repeated key is a long string", fix: "Remove every occurrence of this key.")
-                    }
-                    let quoted = Node.quotedKey(key)
-                    throw object.failure("repeated key \(quoted)",
-                        fix: "Keep one value for \(quoted) if this key is allowed here, or remove every occurrence of it.")
-                }
-                node = object.child(key, .null)
-            default: break
-            }
-        }
-    }
-
-    /// `board` after every op, applied in order, as one transaction; and each op's id, in op order.
+    /// `board` after every op, applied in order to the sheet `target` means, as one transaction; that sheet;
+    /// and each op's id, in op order. Labels, panel ids, mark ids and the board's space are that sheet's:
+    /// an op reaches nothing on another one, and a create takes no id a mark of another one has.
     /// `board` must be at the batch's revision, and below `Revision.last` once every op has passed.
     /// `boardPath` names the board in refusals.
     func apply(
-        to board: Board, at boardPath: String, generateID: () -> MarkID = MarkID.generate
-    ) throws(TackError) -> (board: Board, ids: [MarkID]) {
+        to board: Board, on target: SheetTarget = .only, at boardPath: String, generateID: () -> MarkID = MarkID.generate
+    ) throws(TackError) -> (board: Board, sheet: BoardSheet, ids: [MarkID]) {
+        let sheet = try board.sheet(target, at: boardPath)
+        let place = board.place(of: sheet, at: boardPath)
         guard board.revision == revision else {
-            throw .revisionConflict(source: source, board: boardPath, found: board.revision, expected: revision)
+            throw .revisionConflict(source: source, place: place, found: board.revision, expected: revision)
         }
-        let spaces = MarkSpaces(board, at: boardPath)
-        var marks = board.marks
+        let spaces = MarkSpaces(sheet, at: place)
+        var marks = sheet.marks
         // Reserve even later references so a generated id cannot change what an edit selects.
         // Inspect only strings here. Report malformed fields when their op is reached.
-        var reserved = Set(marks.map(\.id.rawValue))
+        var reserved = Set(board.sheets.flatMap(\.marks).map(\.id.rawValue))
         for node in ops {
             if case .object(let fields) = node.value, case .string(let value)? = fields["id"] {
                 reserved.insert(value)
@@ -125,11 +55,11 @@ public struct MarkBatch {
         var ids: [MarkID] = []
         // List shows the board before this batch, so a listed id may already be gone.
         func editFix() -> String {
-            if ops.count == 1 && marks.isEmpty { return "There is nothing to edit. Send no batch." }
-            if ids.isEmpty && !board.marks.isEmpty {
-                return "Copy only the intended mark's id from \(markListCommand(boardPath)) or, if that mark is absent, drop this op and send no batch if no ops remain."
+            if ops.count == 1 && marks.isEmpty { return "There is nothing to edit\(place.sheet == nil ? "" : " on this sheet"). Send no batch." }
+            if ids.isEmpty && !sheet.marks.isEmpty {
+                return "Copy only the intended mark's id from \(place.listCommand) or, if that mark is absent, drop this op and send no batch if no ops remain."
             }
-            return "Use an id from \(markListCommand(boardPath)) that is still present at this step, or drop this op."
+            return "Use an id from \(place.listCommand) that is still present at this step, or drop this op."
         }
 
         for node in ops {
@@ -165,7 +95,10 @@ public struct MarkBatch {
             switch op {
             case .create:
                 try node.refuseUnknownKeys(allowed: ["op", "id"] + MarkKind.anyRecordKeys)
-                guard slot == nil else { throw .markExists(source: source, at: node.location + ".id", id: id, board: boardPath) }
+                let otherSheet = board.sheets.first { $0.id != sheet.id && $0.marks.contains { $0.id == id } }
+                guard slot == nil, otherSheet == nil else {
+                    throw .markExists(source: source, at: node.location + ".id", id: id, board: boardPath, otherSheet: otherSheet?.name)
+                }
                 marks.append(try record(node, id, in: spaces))
             case .replace:
                 try node.refuseUnknownKeys(allowed: ["op", "id"] + MarkKind.anyRecordKeys)
@@ -179,7 +112,8 @@ public struct MarkBatch {
             ids.append(id)
         }
         guard board.revision < .last else { throw .revisionExhausted(board: boardPath) }
-        return (board.replacingMarks(marks), ids)
+        let marked = sheet.replacingMarks(marks)
+        return (board.putting(marked), marked, ids)
     }
 
     /// Decode a create or replace record with default styles for omitted fields.
@@ -224,57 +158,70 @@ private enum MarkTarget {
     }
 }
 
-/// Quote the board path as one shell argument, including any embedded single quotes.
-public func markListCommand(_ board: String) -> String {
-    let path = board.replacingOccurrences(of: "'", with: "'\\''")
-    return "tack list '\(path)'"
+/// The command that lists the sheet `sheet` means of the board at the path `board`.
+public func markListCommand(_ board: String, sheet: SheetTarget = .only) -> String {
+    "tack list \(shellQuoted(board))\(sheetOption(sheet))"
 }
 
-/// Each panel's image in its original pixels and the board in the layout's bounds.
-/// Both indexes describe the same locked revision, across all rounds.
+/// What follows the board in a command, as a shell takes it, to choose the sheet `sheet` means: a space and the option,
+/// or nothing for a board's only sheet.
+public func sheetOption(_ sheet: SheetTarget) -> String {
+    switch sheet {
+    case .only: ""
+    case .named(let name): " --sheet \(shellQuoted(name.rawValue))"
+    case .id(let id): " --sheet-id \(id)"
+    }
+}
+
+/// Quote `text` as one argument of zsh, bash, sh or fish, including any embedded single quotes and backslashes.
+public func shellQuoted(_ text: String) -> String {
+    // By scalars: an accent after a quote joins it into one character, which is still a quote to the shell. Both stand
+    // escaped outside the quotes: inside them fish reads two backslashes as one, and the others as two.
+    "'" + text.unicodeScalars.map { $0 == "'" || $0 == "\\" ? "'\\\($0)'" : String($0) }.joined() + "'"
+}
+
+/// Each panel's image of one sheet in its original pixels and the sheet in the layout's bounds.
+/// Both indexes describe the same locked revision, across all the sheet's rounds.
 private struct MarkSpaces {
-    let boardPath: String
-    let panels: [PanelID: PixelSize]
+    let place: SheetPlace
+    let panels: [PanelID: BoardLayout.Placement]
     let labels: [String: [PanelID]]
-    /// Nil for a board with no panels, which has no board space.
+    /// The space of marks on the board itself: nil for a sheet with no size, which has none.
     let board: SceneRect?
 
-    init(_ board: Board, at boardPath: String) {
-        self.boardPath = boardPath
-        var sizes: [PanelID: PixelSize] = [:]
+    init(_ sheet: BoardSheet, at place: SheetPlace) {
+        self.place = place
+        let layout = BoardLayout(sheet)
+        panels = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.panel.id, $0) })
         var labels: [String: [PanelID]] = [:]
-        for round in board.rounds {
-            for panel in round.panels {
-                sizes[panel.id] = panel.size
-                if let label = panel.label { labels[label, default: []].append(panel.id) }
-            }
+        for picture in layout.placements {
+            if let label = picture.panel.label { labels[label, default: []].append(picture.panel.id) }
         }
-        panels = sizes
         self.labels = labels
-        self.board = board.rounds.isEmpty ? nil : BoardLayout(board: board).bounds
+        board = layout.isEmpty ? nil : layout.bounds
     }
 
     private var panelFix: String {
         if panels.isEmpty {
-            return "Add an image with tack add, then use the revision and set \"on\" to the panel id string from \(markListCommand(boardPath))."
+            return "Add an image with tack add, then use the revision and set \"on\" to the panel id string from \(place.listCommand)."
         }
-        return "Set \"on\" to a panel id string from \(markListCommand(boardPath))."
+        return "Set \"on\" to a panel id string from \(place.listCommand)."
     }
 
     /// Resolve a target to the panel id to store (nil for the board) and the space
     /// for checking the shape. A label must select exactly one panel across all rounds.
-    func place(_ target: MarkTarget, source: String, at path: String) throws(TackError) -> (panel: PanelID?, space: MarkSpace?) {
+    func place(_ target: MarkTarget, source: String, at path: String, comesBack: Bool = false) throws(TackError) -> (panel: PanelID?, space: MarkSpace?) {
         let panel: PanelID
         switch target {
         case .board:
-            guard let board else { throw .markOnEmptyBoard(source: source, at: path, board: boardPath) }
+            guard let board else { throw .markOnEmptyBoard(source: source, at: path, place: place) }
             return (nil, MarkSpace(name: "board", area: board))
         case .panel(let id):
             panel = id
         case .label(let label):
             guard let matches = labels[label], let id = matches.first else {
                 let hasLabel = labels.contains { $0.value.count == 1 && !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                let fix = hasLabel ? "Run \(markListCommand(boardPath)) to see the labels." : panelFix
+                let fix = hasLabel ? "Run \(place.listCommand) to see the labels." : panelFix
                 throw .invalidMarks(source: source, at: path + ".label", problem: "no panel labelled \"\(label)\". \(fix)")
             }
             guard matches.count == 1 else {
@@ -284,10 +231,42 @@ private struct MarkSpaces {
             }
             panel = id
         }
-        guard let size = panels[panel] else {
+        guard let picture = panels[panel] else {
             throw .markPanelNotFound(source: source, at: path, id: panel, fix: panelFix)
         }
-        return (panel, MarkSpace(name: panel.rawValue, area: SceneRect(x: 0, y: 0, width: Double(size.width), height: Double(size.height))))
+        if comesBack || picture.panel.transform.isIdentity {
+            let size = picture.nativeSize
+            return (panel, MarkSpace(name: panel.rawValue, area: SceneRect(x: 0, y: 0, width: size.width, height: size.height)))
+        }
+        return (panel, MarkSpace(name: panel.rawValue, area: picture.nativeCrop, mapping: picture.mapping))
+    }
+}
+
+extension Mark {
+    /// A finished shape has its lengths, colours and geometry checked by its value types.
+    /// Its points and the box of a note must also fit the sheet where it is written. A note that comes back is as the board had
+    /// it, which can be with a box past the edge.
+    func check(on sheet: BoardSheet, at place: SheetPlace, comesBack: Bool) throws(TackError) {
+        let spaces = MarkSpaces(sheet, at: place)
+        let target = panel.map(MarkTarget.panel) ?? .board
+        let source = "Mark"
+        guard let space = try spaces.place(target, source: source, at: "on", comesBack: comesBack).space else {
+            throw .picturesChanged(place: place)
+        }
+        switch shape {
+        case .note(let note) where comesBack: try space.check(note.at, source: source, at: "at")
+        case .note(let note): try space.check(note, source: source, at: "at")
+        case .rect(let box, _), .circle(let box, _):
+            try space.check(box.from, source: source, at: "from")
+            try space.check(box.to, source: source, at: "to")
+        case .line(let line, _), .arrow(let line, _), .dashed(let line, _):
+            try space.check(line.from, source: source, at: "from")
+            try space.check(line.to, source: source, at: "to")
+        case .pen(let path, _):
+            for (index, point) in path.points.enumerated() {
+                try space.check(point, source: source, at: "points[\(index)]")
+            }
+        }
     }
 }
 
@@ -299,16 +278,16 @@ private enum MarkOp: String {
 }
 
 /// The styles a create or replace op may leave out, and the values they then take.
-enum MarkDefaults {
-    static let strokeWidth = MarkLength(10)!
-    static let strokeColor = MarkColor("#ff3b30")!
-    static let noteSize = MarkLength(40)!
-    static let noteColor = MarkColor("#1a1a1a")!
-    static let noteFill = MarkColor("#ffe27a")!
+public enum MarkDefaults {
+    public static let strokeWidth = MarkLength(10)!
+    public static let strokeColor = MarkColor("#ff3b30")!
+    public static let noteSize = MarkLength(40)!
+    public static let noteColor = MarkColor("#1a1a1a")!
+    public static let noteFill = MarkColor("#ffe27a")!
 
     /// min(700, the longest line's length in Unicode scalars x size x 0.6 + 2 x size), with lines
     /// split at LF.
-    static func noteWidth(_ text: NoteText, size: MarkLength) -> MarkLength {
+    public static func noteWidth(_ text: NoteText, size: MarkLength) -> MarkLength {
         // A split always gives at least one line.
         let longest = text.rawValue.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map(\.count).max()!
         // 2 x size is positive, so the sum is positive, or infinite and then 700.

@@ -105,7 +105,7 @@ private struct SessionFixture {
 
     func request(_ name: String) -> ImportRequest { ImportRequest(source: url(name), label: nil) }
 
-    func drop(_ names: String...) -> Drop { Drop(names.map(request)) }
+    func drop(_ names: String...) -> Drop { Drop(names.map(request), on: .initial) }
 
     func draft() throws -> Draft { try store.createDraft([request("a.png")]).draft }
 }
@@ -143,7 +143,8 @@ func draftOperations() throws {
     #expect(session.begin(.trash, on: draft.id) == .busy(.adding))
     let addedAgain = again.perform(movingToTrash: neverTrash)
     #expect(try BoardFolder.open(at: draft.boardURL).read() == committed.board)
-    #expect(session.complete(addedAgain) == [.added(draft.id, committed)])
+    #expect(session.complete(addedAgain)
+        == [.added(draft.id, AddedRound(board: committed.board, round: committed.round, wasThere: true, thumbnailWarnings: []))])
     #expect(session.complete(addedAgain) == [])
 
     // A failed add ends its operation with the store's error, and the board takes work again.
@@ -520,7 +521,7 @@ func pickerAndDropRounds() throws {
         return
     }
     let firstRound = try BoardFolder.open(at: drafts[0].boardURL).read().rounds
-    let drop = Drop(more)
+    let drop = Drop(more, on: .initial)
     let add = try #require(session.begin(.add(drop), on: drafts[0].id).started)
     let added = session.complete(add.perform(movingToTrash: neverTrash))
     #expect(added == [.added(drafts[0].id, try addedRound(drop, on: drafts[0]))])
@@ -559,7 +560,7 @@ func pickerAndDropRounds() throws {
         let images = [a, folder.path(refusal.name)].map { ImportRequest(source: URL(filePath: $0), label: nil) }
         #expect(throws: DraftStoreError.tack(refusal.error)) { try store.createDraft(images) }
         #expect(try listing(store.root.filePath) == stored, "\(refusal.name)")
-        let failing = try #require(session.begin(.add(Drop(images)), on: drafts[1].id).started)
+        let failing = try #require(session.begin(.add(Drop(images, on: .initial)), on: drafts[1].id).started)
         #expect(session.complete(failing.perform(movingToTrash: neverTrash)) == [.addFailed(drafts[1].id, .tack(refusal.error), .notCommitted)])
         #expect(try fileBytes(boardFile) == boardBefore, "\(refusal.name)")
     }
@@ -571,7 +572,7 @@ func pickerAndDropRounds() throws {
     try Data("not a folder".utf8).write(to: URL(filePath: thumbnails))
     let c = folder.path("C.png")
     try writeImage(c, width: 6, height: 7, shade: 3)
-    let blocked = try #require(session.begin(.add(Drop([ImportRequest(source: URL(filePath: c), label: nil)])), on: drafts[1].id).started)
+    let blocked = try #require(session.begin(.add(Drop([ImportRequest(source: URL(filePath: c), label: nil)], on: .initial)), on: drafts[1].id).started)
     let warned = session.complete(blocked.perform(movingToTrash: neverTrash))
     let blockedBoard = try BoardFolder.open(at: drafts[1].boardURL).read()
     #expect(blockedBoard.revision == Revision(2))
@@ -599,20 +600,21 @@ func pickerAndDropRounds() throws {
     #expect(framed.round.panels.map { [$0.size.width, $0.size.height] } == [[3, 4]])
 }
 
-@Test("A failed add's drop is taken as committed, or as not committed, only when the draft's record names the drop's own round; a record naming another round or no drop, or one that cannot be read, leaves what came of the drop unknown")
+@Test("A failed add's drop is taken as committed, as not committed, or as one whose round may have been removed, only when the draft's record names the drop's own round; a record naming another round or no drop, or one that cannot be read, leaves what came of the drop unknown")
 func dropCommitMatchesOnlyTheDropsOwnRound() {
     let round = RoundID.generate()
     let other = RoundID.generate()
     let unreadable = DraftStoreError.notADraft(folder: "/drafts/one", .recordMissing)
     #expect(DropCommit(of: round, given: .success(.committed(round))) == .committed)
     #expect(DropCommit(of: round, given: .success(.notCommitted(round))) == .notCommitted)
+    #expect(DropCommit(of: round, given: .success(.mayHaveBeenRemoved(round))) == .mayHaveBeenRemoved)
     #expect(DropCommit(of: round, given: .success(.committed(other))) == .recordNamesOther(.committed(other)))
     #expect(DropCommit(of: round, given: .success(.notCommitted(other))) == .recordNamesOther(.notCommitted(other)))
     #expect(DropCommit(of: round, given: .success(nil)) == .recordNamesOther(nil))
     #expect(DropCommit(of: round, given: .failure(unreadable)) == .unreadable(unreadable))
 }
 
-@Test("While an add runs on a temporary board, another add and a save do not start; a failed add ends with the store's error and whether its drop committed, read from the draft's record under its lease, and the board takes work again; a completion given after another operation began changes nothing; only the same drop is added again, once, even after tack add added a round, and a drop whose image is gone since is the round it added; a record that cannot be written leaves what came of a drop unknown; a board rolled back below the revision a drop began on refuses it")
+@Test("While an add runs on a temporary board, another add and a save do not start; a failed add ends with the store's error and whether its drop committed, read from the draft's record under its lease, and the board takes work again; a completion given after another operation began changes nothing; only the same drop is added again, once, but not after tack add added a round, and a drop whose image is gone since is the round it added; a record that cannot be written leaves what came of a drop unknown; a board rolled back below the revision a drop began on refuses it")
 func serializedImportAndReconciliation() throws {
     let fixture = try SessionFixture()
     let drop = fixture.drop("b.png")
@@ -675,7 +677,7 @@ func serializedImportAndReconciliation() throws {
         let board = try BoardFolder.open(at: d.boardURL).read()
         let round = try #require(board.rounds.first { $0.id == drop.round })
         let again = try #require(session.begin(.add(drop), on: d.id).started)
-        #expect(session.complete(again.perform(movingToTrash: neverTrash)) == [.added(d.id, AddedRound(board: board, round: round, thumbnailWarnings: []))])
+        #expect(session.complete(again.perform(movingToTrash: neverTrash)) == [.added(d.id, AddedRound(board: board, round: round, wasThere: true, thumbnailWarnings: []))])
         #expect(try fileBytes(manifest) == before)
     }
 
@@ -685,8 +687,8 @@ func serializedImportAndReconciliation() throws {
     let images = e.boardURL.appending(path: "images").filePath
     let manifest = e.boardURL.appending(path: "board.json").filePath
 
-    // A drop the images folder refuses, then a round tack add adds: the drop did not commit, and
-    // tack add's round is not taken for it. The same drop, added again once, adds its round once.
+    // A drop the images folder refuses, then added again once, adds its round once. One refused before a
+    // round tack add adds is not that round, may have been removed, and is not added.
     let pending = fixture.drop("d.png")
     let failing = try #require(session.begin(.add(pending), on: e.id).started)
     try #require(chmod(images, 0o555) == 0)
@@ -694,14 +696,23 @@ func serializedImportAndReconciliation() throws {
     try #require(chmod(images, 0o755) == 0)
     #expect(session.complete(refused)
         == [.addFailed(e.id, .tack(.io(operation: "copy", path: fixture.folder.path("d.png"), errno: EACCES)), .notCommitted)])
-    #expect(try tack("add", e.boardURL.filePath, "c.png", in: fixture.folder).status == 0)
     #expect(try e.lastDrop() == .notCommitted(pending.round))
-    let retried = try #require(session.begin(.add(pending), on: e.id).started)
+    let atOne = try fileBytes(manifest)
+    #expect(try tack("add", e.boardURL.filePath, "c.png", in: fixture.folder).status == 0)
+    let atTwo = try fileBytes(manifest)
+    #expect(try e.lastDrop() == .mayHaveBeenRemoved(pending.round))
+    let tooLate = try #require(session.begin(.addAgain(pending), on: e.id).started)
+    #expect(session.complete(tooLate.perform(movingToTrash: neverTrash))
+        == [.addFailed(e.id, .notAddedAgain(.mayHaveBeenRemoved(pending.round)), .mayHaveBeenRemoved)])
+    #expect(try fileBytes(manifest) == atTwo)
+    try atOne.write(to: URL(filePath: manifest))
+    let retried = try #require(session.begin(.addAgain(pending), on: e.id).started)
     let retriedOutcome = retried.perform(movingToTrash: neverTrash)
     let pendingAdded = try addedRound(pending, on: e)
-    #expect(pendingAdded.board.revision == Revision(3))
+    #expect(pendingAdded.board.revision == Revision(2))
     #expect(pendingAdded.board.rounds.map(\.id).filter { $0 == pending.round }.count == 1)
     #expect(session.complete(retriedOutcome) == [.added(e.id, pendingAdded)])
+    #expect(try tack("add", e.boardURL.filePath, "c.png", in: fixture.folder).status == 0)
 
     // A drop whose record cannot be written: the record still names the drop before, so what came
     // of this one is unknown, and the board is as it was.
@@ -786,7 +797,7 @@ func moveCopyAndOwnership() throws {
     let damaged = try fixture.draft()
     #expect(session.register(damaged) == [])
     let damagedBoard = try BoardFolder.open(at: damaged.boardURL)
-    let damagedImage = try damagedBoard.path(of: try #require(try damagedBoard.read().rounds.first?.panels.first).image)
+    let damagedImage = damagedBoard.path(of: try #require(try damagedBoard.read().rounds.first?.panels.first).image)
     try FileManager.default.removeItem(atPath: damagedImage)
     let beside = try listing(folder.url.filePath)
     let refusedCopy = try #require(session.begin(.copy(to: fixture.url("C2.tack")), on: damaged.id).started)
@@ -952,4 +963,190 @@ func moveCopyAndOwnership() throws {
     #expect(unrecordedBin.moved == [])
     #expect(!FileManager.default.fileExists(atPath: folder.path("U.tack")))
     #expect(try listing(unrecorded.folder.filePath) == ["Untitled.tack", "draft.json"])
+}
+
+/// A temporary board made of images dropped on the blank board, the window that shows it, also once it is saved, and what the
+/// app does for both, at once.
+private final class DroppedBoard {
+    let fixture: SessionFixture
+    private var routing: AppRouting
+    private var window: WindowID?
+    private(set) var url = URL(filePath: "/")
+    private(set) var status = BoardStatus()
+    private(set) var editing = BoardEditing()
+    /// What the clipboard has, by its types.
+    var clipboard: [UTType: Data] = [:]
+    /// The files made of the images pasted.
+    private(set) var pastedFiles: [PastedFile] = []
+    /// What the window said last.
+    private(set) var news: WindowNews?
+
+    /// Drops the images `names` together on the blank board, or with none leaves it blank. What came of the drop is given
+    /// twice, once the window has read the board.
+    init(_ names: String...) throws {
+        fixture = try SessionFixture()
+        routing = AppRouting(bench: false, store: fixture.store)
+        for case .window(.showBlankBoard(let blank, _)) in routing.newBoard(minimized: []) { window = blank }
+        guard !names.isEmpty else { return }
+        let picked = routing.pick(names.map { .url(fixture.url($0)) }, from: window)
+        guard case .window(.lookUp(let request, let offer, let target))? = picked.first else { preconditionFailure("\(picked)") }
+        let resolved = routing.resolved(request, Resolution(offer, on: target, drafts: routing.drafts), active: true)
+        guard case .open(let opening)? = resolved.first else { preconditionFailure("\(resolved)") }
+        let made = opening.perform()
+        try take(routing.opened(made, active: true))
+        try take(routing.opened(made, active: true))
+    }
+
+    private func read() throws {
+        _ = status.apply(.success(try readSnapshot(url.filePath)))
+        editing.read(status)
+    }
+
+    private func take(_ effects: [AppEffect]) throws {
+        for effect in effects {
+            switch effect {
+            case .window(.openDraft(let opened, _, let path, _, _, _)):
+                (window, url) = (opened, URL(filePath: path))
+                try read()
+            case .window(.replace(_, with: let next, let path, _, _)):
+                (window, url) = (next, URL(filePath: path))
+                (editing, status) = (BoardEditing(after: editing.history), BoardStatus(replacing: status, leaving: nil))
+                try read()
+            case .write(let operation): try take(routing.completed(operation.perform(movingToTrash: neverTrash), key: nil))
+            case .copy(let copy): _ = routing.copied(copy.perform(), key: nil)
+            case .edit(let write): try take(routing.edited(write.perform()))
+            case .edited(let edit, let outcome, _): editing.ended(edit, outcome, in: status)
+            case .dropped(let pieces, _): editing.dropped(pieces, in: status)
+            case .open(let opening): try take(routing.opened(opening.perform(), active: true))
+            case .convert(let paste):
+                let completed = paste.perform()
+                if case .success(let file) = completed.outcome { pastedFiles.append(file) }
+                try take(routing.converted(completed, active: true))
+            case .discard(let file): file.remove()
+            case .window(.say(let said, _)): news = said
+            default: break
+            }
+        }
+    }
+
+    func paste() throws {
+        let copied = clipboard
+        let reader = ClipboardReader(
+            changeCount: { 1 }, types: { copied.keys.map(\.identifier) }, files: { [] }, bytes: { UTType($0).flatMap { copied[$0] } })
+        guard let clipping = try reader.read() else { return }
+        try take(routing.paste(clipping, on: try #require(window), showing: status.shownSheet?.id, in: status.shown?.folderID))
+        if status.shown != nil { try read() }
+    }
+
+    func addAgain() throws { try take(routing.addAgain(on: try #require(window))) }
+
+    /// How many of the files made of the images pasted are there still.
+    var pastedFilesLeft: Int { pastedFiles.filter { FileManager.default.fileExists(atPath: $0.url.filePath) }.count }
+
+    func save(to board: URL) throws { try take(routing.save(try #require(window), to: board)) }
+
+    func copy(to board: URL) throws { try take(routing.copy(try #require(window), to: board)) }
+
+    /// Has the edit of `commit` made and reads the board. False when there is none.
+    func make(_ commit: BoardEditing.Commit) throws -> Bool {
+        guard case .write(let edit) = commit else { return false }
+        try take(routing.edit(edit, on: try #require(window)))
+        try read()
+        return true
+    }
+
+    func step(_ step: HistoryStep) throws -> Bool { try make(editing.step(step, in: status)) }
+
+    /// The bytes of the image of each picture on the board, in order.
+    func pictures() throws -> [Data] {
+        try BoardFolder.open(at: url).read().rounds.flatMap(\.panels).map { try fileBytes(url.appending(path: $0.image.path).filePath) }
+    }
+}
+
+@Test("Images dropped together are one edit to undo, once, however often the drop is delivered and whoever reads the board first, also once it is saved: undone, the sheet is empty and the board keeps its images, and made again the same round is there with the same ids and images")
+func dropIsUndoneAfterTheSave() throws {
+    let w = try DroppedBoard("a.png", "b.png")
+    try w.save(to: w.fixture.url("S.tack"))
+    let board = try BoardFolder.open(at: w.fixture.url("S.tack"))
+    let dropped = try board.read(), pictures = try w.pictures()
+    let images = try listing(w.fixture.folder.path("S.tack/images"))
+    #expect(dropped.revision == Revision(1) && dropped.rounds.map(\.panels.count) == [2] && images.count == 2)
+
+    #expect(try w.step(.undo))
+    let undone = try board.read()
+    #expect(undone.revision == Revision(2) && undone.rounds == [])
+    #expect(try listing(w.fixture.folder.path("S.tack/images")) == images)
+    #expect(try !w.step(.undo))
+    #expect(try w.step(.redo))
+    let again = try board.read()
+    #expect(again.revision == Revision(3) && again.rounds == dropped.rounds)
+    #expect(try w.pictures() == pictures)
+    #expect(try !w.step(.redo))
+}
+
+@Test("An image pasted on the blank board, with the address it came from beside it, makes a temporary board of its very pixels, transparent ones too, with no label, and leaves no file of it outside the board")
+func pastedImagesAreAddedAsTheyWere() throws {
+    let red: [UInt8] = [200, 40, 20, 255], clear: [UInt8] = [0, 0, 0, 0]
+    let w = try DroppedBoard()
+    w.clipboard = [.tiff: try encoded([image([red, clear], width: 2)], as: .tiff), .url: Data("https://example.com/a.png".utf8)]
+    try w.paste()
+    #expect(w.pastedFiles.count == 1 && w.pastedFilesLeft == 0)
+    let made = try BoardFolder.open(at: w.url).read()
+    #expect(made.revision == Revision(1) && made.rounds.map { $0.panels.map(\.label) } == [[nil]])
+    #expect(try w.pictures().map { try decoded($0).pixels } == [[red, clear]])
+}
+
+@Test("An image pasted on a temporary board that cannot be written then is added again as it was pasted, whatever was copied since, once. The file of it stays for as long as that is offered, and goes once it is added, or the board is saved without it")
+func pastedImageIsAddedAgain() throws {
+    let red: [UInt8] = [200, 40, 20, 255], blue: [UInt8] = [30, 50, 220, 255]
+    let w = try DroppedBoard("a.png")
+    let images = w.url.appending(path: "images").filePath
+    /// Pastes an image of this one pixel while the board takes none.
+    func fail(_ pixel: [UInt8]) throws {
+        w.clipboard = [.png: try encoded([image([pixel], width: 1)], as: .png)]
+        try #require(chmod(images, 0o555) == 0)
+        try w.paste()
+        try #require(chmod(images, 0o755) == 0)
+    }
+    try fail(red)
+    #expect(w.news?.offers == [.addAgain])
+    #expect(w.pastedFiles.count == 1 && w.pastedFilesLeft == 1)
+    #expect(try BoardFolder.open(at: w.url).read().revision == Revision(1))
+    w.clipboard = [.png: try encoded([image([blue], width: 1)], as: .png)]
+    try w.addAgain()
+    #expect(w.pastedFilesLeft == 0)
+    try w.addAgain()
+    #expect(try BoardFolder.open(at: w.url).read().rounds.map(\.panels.count) == [1, 1])
+    #expect(try decoded(try #require(w.pictures().last)).pixels == [red])
+
+    try fail(blue)
+    #expect(w.pastedFiles.count == 2 && w.pastedFilesLeft == 1)
+    try w.save(to: w.fixture.url("S.tack"))
+    #expect(w.pastedFilesLeft == 0)
+}
+
+@Test("Deleting every picture of an image leaves its file on the board, also once that is saved, for undo to put them all back; a copy gets the images still named alone, and undo leaves it as it is")
+func deletedImagesStayForUndo() throws {
+    let w = try DroppedBoard("a.png", "b.png", "b.png")
+    let whole = try BoardFolder.open(at: w.url).read(), pictures = try w.pictures()
+    let panels = whole.rounds[0].panels
+    #expect(panels[1].image == panels[2].image)
+    var selection = BoardSelection()
+    selection.read(w.status.shownSheet, in: w.status.shown?.folderID)
+    selection.select(.picture(panels[1].id))
+    selection.move(.right, extending: true)
+    let deletion = try #require(w.editing.deletion(of: selection, in: w.status))
+    #expect(deletion.question == "Delete 2 pictures?")
+    #expect(try w.make(w.editing.make(deletion)))
+    let (saved, copy) = (w.fixture.url("S.tack"), w.fixture.url("C.tack"))
+    try w.save(to: saved)
+    try w.copy(to: copy)
+    func images(_ board: URL) throws -> Int { try listing(board.appending(path: "images").filePath).count }
+    let files = [try images(saved), try images(copy)]
+    #expect(files == [2, 1])
+
+    #expect(try w.step(.undo))
+    #expect(try BoardFolder.open(at: saved).read().rounds == whole.rounds)
+    #expect(try w.pictures() == pictures)
+    #expect(try BoardFolder.open(at: copy).read().rounds.map { $0.panels.map(\.id) } == [[panels[0].id]])
 }

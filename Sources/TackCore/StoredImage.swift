@@ -57,7 +57,7 @@ func withStoredImage<T>(
 }
 
 /// Fails unless `image`, stored at `path`, is `size` pixels, the size board.json gives it.
-private func checkSize(of image: CGImage, atPath path: String, is size: PixelSize) -> Result<Void, TackError> {
+func checkSize(of image: CGImage, atPath path: String, is size: PixelSize) -> Result<Void, TackError> {
     guard image.width == size.width, image.height == size.height else {
         return .failure(.imageSizeChanged(
             path: path, width: image.width, height: image.height, boardWidth: size.width, boardHeight: size.height
@@ -161,7 +161,7 @@ private func openStoredImage(atPath path: String) -> Result<(CGImageSource, CGIm
 }
 
 /// `source`, the image stored at `path` as ImageIO opened it, and its first frame, not yet decoded.
-private func firstFrame(of source: CGImageSource?, atPath path: String) -> Result<(CGImageSource, CGImage), TackError> {
+func firstFrame(of source: CGImageSource?, atPath path: String) -> Result<(CGImageSource, CGImage), TackError> {
     guard let source,
           let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
     else { return .failure(.notAnImage(path: path)) }

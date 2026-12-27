@@ -4,8 +4,9 @@ import TackViewer
 import UniformTypeIdentifiers
 
 /// Does what AppRouting gives: it owns the windows, the panels and sheets, and the two queues the work off the
-/// main thread runs on, and tells routing what came of each. Never activates the app: a window comes to the
-/// front of the screen while the app in front keeps the keyboard, unless routing gives the window the keyboard.
+/// main thread runs on, and tells routing what came of each. Activates the app only for a board picked in the Dock's
+/// menu: a window comes to the front of the screen while the app in front keeps the keyboard, unless routing gives the
+/// window the keyboard.
 /// The windows' controllers call it for what happens in them; it lives as long as the process.
 @MainActor
 final class AppCoordinator {
@@ -22,12 +23,11 @@ final class AppCoordinator {
     /// a temporary board not held here: a lease taken twice in one process reads as another copy's. Windows so
     /// open in the order asked for, which bench mode numbers them by.
     private let lookups = DispatchQueue(label: "tack.lookups")
-    /// Does the writes on the temporary boards held here, the copies of saved boards and the PNGs of boards, one at a
-    /// time.
+    /// Does the writes on the temporary boards held here, the changes made by hand to any board, the copies of saved boards
+    /// and the PNGs of boards, one at a time.
     private let writes = DispatchQueue(label: "tack.writes")
 
     private let newNames = NewNamesOnly { .notSaved(.collision(path: $0)) }
-    private let newPictures = NewNamesOnly { .notExported(reason: TackError.outputExists(output: $0).message) }
 
     /// The folder of each share since launch. A service can hand on a link to the PNG in it, so the folder of one that
     /// was shared stays until the app ends.
@@ -39,10 +39,93 @@ final class AppCoordinator {
     private var waiting: [AppEffect] = []
     private var performing = false
 
+    /// The boards the badge of the Dock icon counts; nil in bench mode, which shows nothing in the Dock.
+    private var unseen = BenchSession.shared == nil ? UnseenBoards() : nil {
+        didSet {
+            let badge = unseen?.badge
+            if badge != oldValue?.badge { NSApp.dockTile.badgeLabel = badge }
+        }
+    }
+    /// The boards open, by project, for the menu of the Dock icon and the Window menu.
+    private(set) lazy var openBoards = OpenBoardsMenu(
+        of: { [unowned self] in
+            routing.windows.compactMap { id in
+                boards[id].map { ProjectBoard(window: id, title: $0.window.title, project: $0.project) }
+            }
+        },
+        in: { [unowned self] in boards[$0]?.window })
+    /// The boards' windows, the one last in front at the end. The Dock icon names its project.
+    private var frontBoards: [WindowID] = [] {
+        didSet { if frontBoards.last != oldValue.last { nameProject() } }
+    }
+
     /// File > Open Recent's items, picked from the key window.
     private(set) lazy var openRecent = RecentBoardsMenu(keeping: 0) { [weak self] url in
         guard let self else { return }
         pickRecent(url, from: keyWindow())
+    }
+
+    /// Fill the menus of Picture > Move Before… and Move to Sheet….
+    private(set) lazy var moveBefore = moveMenu(for: .moveBefore)
+    private(set) lazy var moveToSheet = moveMenu(for: .moveToSheet)
+
+    private func moveMenu(for key: BoardKey) -> MoveMenu {
+        MoveMenu { [weak self] in
+            self?.keyWindow().flatMap { self?.boards[$0] }?.choices(for: key)
+        } pick: { [weak self] move in
+            self?.keyWindow().flatMap { self?.boards[$0] }?.move(move, by: key)
+        }
+    }
+
+    // MARK: - The Dock
+
+    /// Has the Dock icon name the project of the board last in front.
+    private func nameProject() {
+        ProjectTile.nameOnIcon(frontBoards.last.flatMap { boards[$0]?.project })
+    }
+
+    private func cameToFront(_ id: WindowID) {
+        guard takesRequests else { return }
+        frontBoards = frontBoards.filter { $0 != id } + [id]
+    }
+
+    /// Looks up the project of the board at `path`, in the window `id`, off the main thread.
+    private func findProject(of id: WindowID, at path: String) {
+        run(on: lookups) {
+            BoardProject(board: URL(filePath: path, directoryHint: .isDirectory), home: .homeDirectory)
+        } then: { app, project in
+            app.boards[id]?.project = project
+            if app.frontBoards.last == id { app.nameProject() }
+        }
+    }
+
+    /// The board's window `id` became the key window, or the app came to the front with it key.
+    func boardBecameKey(_ id: WindowID) {
+        cameToFront(id)
+        if NSApp.isActive { unseen?.looked(at: id) }
+    }
+
+    func becameActive() {
+        if let id = activeWindow(), boards[id] != nil { boardBecameKey(id) }
+    }
+
+    private var quietTime = QuietTime()
+
+    /// The person did something in the app.
+    func gotInput() { quietTime.gotInput(at: ProcessInfo.processInfo.systemUptime) }
+
+    /// Whether the person has done nothing for a moment, in this app or another one.
+    var isQuiet: Bool {
+        let anyInput = CGEventType(rawValue: UInt32.max)!
+        return quietTime.isLongEnough(
+            at: ProcessInfo.processInfo.systemUptime,
+            macCount: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput))
+    }
+
+    /// The person clicked or scrolled in `window`.
+    func touched(_ window: NSWindow?) {
+        guard unseen?.badge != nil, let id = boards.first(where: { $0.value.window === window })?.key else { return }
+        unseen?.looked(at: id)
     }
 
     // MARK: - The app's events
@@ -61,7 +144,11 @@ final class AppCoordinator {
         perform(routing.reopen(minimized: Set(windows.filter { $0.value.isMiniaturized }.keys)))
     }
 
+    /// Whether the app quits as asked. What is being typed in its windows is committed first, and what is refused stops it, as does a
+    /// stroke left to review.
     func quit() -> NSApplication.TerminateReply {
+        let refused = boards.values.filter { !$0.commitAll() }
+        guard refused.isEmpty else { return .terminateCancel }
         switch routing.requestQuit() {
         case .now:
             return .terminateNow
@@ -97,12 +184,12 @@ final class AppCoordinator {
 
     func save() {
         guard menu.save, let id = keyWindow() else { return }
-        showSavePanel(on: id)
+        save(id)
     }
 
     func saveAs() {
         guard menu.saveAs, let id = keyWindow() else { return }
-        showCopyPanel(on: id)
+        saveAs(id)
     }
 
     func copyBoardPath() {
@@ -117,13 +204,68 @@ final class AppCoordinator {
         perform(routing.recover(asked: true))
     }
 
-    /// Whether Export as PNG… acts on the key window: not on an empty board, nor in bench mode.
-    var exportsBoard: Bool { keyWindow().map { showsPanels($0) && routing.startsExport(of: $0) } ?? false }
+    /// Whether Export… acts on the key window: not on an empty sheet, nor in bench mode.
+    var exportsBoard: Bool { keyWindow().map { boards[$0]?.picturedSheet != nil && routing.startsExport(of: $0) } ?? false }
 
-    /// Whether Share… acts on the key window, as `exportsBoard` says for Export as PNG….
-    var sharesBoard: Bool { keyWindow().map { showsPanels($0) && routing.startsShare(of: $0) } ?? false }
+    /// Whether Export Selection… does too: with pictures or a round selected, and nothing under way there.
+    var exportsSelection: Bool { exportsBoard && keyWindow().flatMap { boards[$0] }?.picturedSelection != nil }
 
-    private func showsPanels(_ id: WindowID) -> Bool { boards[id]?.controls?.hasPanels ?? false }
+    /// Whether Share… acts on the key window, as `exportsBoard` says for Export….
+    var sharesBoard: Bool { keyWindow().map { boards[$0]?.picturedSheet != nil && routing.startsShare(of: $0) } ?? false }
+
+    /// Whether the board in the key window has a sheet `step` tabs after the one shown, to go to from the View menu.
+    func hasSheet(by step: Int) -> Bool { keyWindow().flatMap { boards[$0] }?.hasSheet(by: step) ?? false }
+
+    func stepSheet(by step: Int) {
+        keyWindow().flatMap { boards[$0] }?.stepSheet(by: step)
+    }
+
+    /// Whether View > All Sheets acts on the key window, and whether that one shows them now.
+    var hasAllSheets: Bool { keyWindow().flatMap { boards[$0] }?.hasAllSheets ?? false }
+    var showsAllSheets: Bool { keyWindow().flatMap { boards[$0] }?.showsAllSheets ?? false }
+
+    func toggleAllSheets() {
+        keyWindow().flatMap { boards[$0] }?.toggleAllSheets()
+    }
+
+    /// Whether View > Comments acts on the key window, and whether that one shows them now.
+    var hasComments: Bool { keyWindow().flatMap { boards[$0] }?.hasComments ?? false }
+    var showsComments: Bool { keyWindow().flatMap { boards[$0] }?.showsComments ?? false }
+
+    func toggleComments() {
+        keyWindow().flatMap { boards[$0] }?.toggleComments()
+    }
+
+    /// Whether View > Show Objects acts on the key window.
+    var hasObjects: Bool { keyWindow().flatMap { boards[$0] }?.hasObjects ?? false }
+
+    func showObjects() {
+        keyWindow().flatMap { boards[$0] }?.showObjects()
+    }
+
+    /// Whether View > Hide Pins acts on the key window, and whether that one has its pins away now.
+    var hasPins: Bool { keyWindow().flatMap { boards[$0] }?.hasPins ?? false }
+    var hidesPins: Bool { keyWindow().flatMap { boards[$0] }?.hidesPins ?? false }
+
+    func togglePins() {
+        keyWindow().flatMap { boards[$0] }?.togglePins()
+    }
+
+    /// Whether `choice` of the Tool menu can be made in the key window, and whether it is what that one has.
+    func takes(_ choice: DrawingChoice) -> Bool { keyWindow().flatMap { boards[$0] }?.takes(choice) ?? false }
+    func shows(_ choice: DrawingChoice) -> Bool { keyWindow().flatMap { boards[$0] }?.shows(choice) ?? false }
+
+    func choose(_ choice: DrawingChoice) {
+        keyWindow().flatMap { boards[$0] }?.choose(choice)
+    }
+
+    /// Whether `key`, a command of the Picture menu, acts on the key window.
+    func takes(_ key: BoardKey) -> Bool { keyWindow().flatMap { boards[$0] }?.takes(key) ?? false }
+
+    /// Has `key` do what it does in the key window. Those that offer places open a menu of them on the board there.
+    func take(_ key: BoardKey) {
+        keyWindow().flatMap { boards[$0] }?.take(key)
+    }
 
     func shareBoard() {
         guard sharesBoard, let id = keyWindow() else { return }
@@ -131,13 +273,30 @@ final class AppCoordinator {
     }
 
     func exportBoard() {
-        guard exportsBoard, let id = keyWindow(), let board = routing.board(in: id) else { return }
-        let panel = destinationPanel(
-            for: .png, named: BoardPicture.name(of: board), message: "The PNG shows the whole board with its marks.")
-        panel.delegate = newPictures
+        guard exportsBoard, let id = keyWindow(), let sheet = boards[id]?.picturedSheet else { return }
+        export(sheet, of: id, message: "The PNG shows the whole \(sheet.name == nil ? "board" : "sheet") with its marks.") {
+            .export(to: $0, replacing: $1)
+        }
+    }
+
+    func exportSelection() {
+        guard exportsSelection, let id = keyWindow(), let (sheet, pictures) = boards[id]?.picturedSelection else { return }
+        export(
+            sheet, of: id,
+            message: "The PNG includes selected pictures, their labels and marks, and background marks inside the rectangle."
+        ) { .selection(pictures, to: $0, replacing: $1) }
+    }
+
+    /// Asks where to save a PNG of `sheet`, which the window `id` shows now, and writes it there for `use` of that place. Another sheet or
+    /// selection by the time the panel ends changes nothing about it.
+    private func export(_ sheet: PicturedSheet, of id: WindowID, message: String, for use: @escaping (URL, PNGReplacement?) -> BoardPicture.Use) {
+        guard let board = routing.board(in: id) else { return }
+        let panel = destinationPanel(for: .png, named: BoardPicture.name(of: sheet, on: board), message: message)
+        let choice = PNGChoice()
+        panel.delegate = choice
         begin(panel, on: id, answering: nil) { [weak self] destination in
             guard let self else { return }
-            perform(routing.picture(of: id, for: .export(to: destination.url)))
+            perform(routing.picture(of: id, showing: sheet, for: use(destination.url, choice.replacement)))
         }
     }
 
@@ -164,18 +323,85 @@ final class AppCoordinator {
     }
 
     func dropped(_ offer: [OfferedItem], on id: WindowID) {
-        perform(routing.drop(offer, on: id))
+        perform(routing.drop(offer, on: id, showing: boards[id]?.shownSheet, in: boards[id]?.shownFolder))
     }
 
-    /// Save…, on the window of a temporary board.
+    /// Whether something on the clipboard is pasted on the window `id` now: not while a question or a panel is open on it.
+    func pastes(on id: WindowID) -> Bool {
+        window(of: id).attachedSheet == nil && routing.startsPaste(on: id) && ClipboardReader.general.hasOffer
+    }
+
+    /// What is on the clipboard, for a paste on the window `id`; nil when nothing is pasted there. The window says why when it
+    /// cannot be read.
+    func clipping(for id: WindowID) -> Clipping? {
+        guard pastes(on: id) else { return nil }
+        do throws(PasteRefusal) {
+            return try ClipboardReader.general.read()
+        } catch {
+            say(.notPasted(error), on: id)
+            return nil
+        }
+    }
+
+    func pasted(_ clipping: Clipping, on id: WindowID) {
+        perform(routing.paste(clipping, on: id, showing: boards[id]?.shownSheet, in: boards[id]?.shownFolder))
+    }
+
+    /// Save…, on the window of a temporary board. What is being typed in it is committed first, and the panel comes once
+    /// it is written; a name or a label refused leaves it at that.
     func save(_ id: WindowID) {
+        guard boards[id]?.commitTyping() ?? true, !routing.waits(.save, on: id) else { return }
         showSavePanel(on: id)
     }
 
+    /// Save As…, on the window of a board, as `save`: what is being typed is on the copy.
+    private func saveAs(_ id: WindowID) {
+        guard boards[id]?.commitTyping() ?? true, !routing.waits(.saveAs, on: id) else { return }
+        showCopyPanel(on: id)
+    }
+
+    /// Makes `change` to the sheets of the board of the window `id`, which asks for it.
+    func change(_ change: SheetChange, on id: WindowID) {
+        perform(routing.change(change, on: id))
+    }
+
+    /// Makes `edit` of what is on the sheets of the board of the window `id`, which asks for it.
+    func edit(_ edit: BoardEdit, on id: WindowID) {
+        perform(routing.edit(edit, on: id))
+    }
+
+    /// Sends `reviewed`, the Open comments of the board in `folder` that the window `id` shows, which asks for it.
+    func send(_ reviewed: [CommentReview], in folder: FileID, on id: WindowID) {
+        perform(routing.send(reviewed, in: folder, on: id))
+    }
+
+    /// Whether an edit of what is on its board's sheets starts in the window `id` now.
+    func editsBoard(in id: WindowID) -> Bool {
+        routing.editsBoard(in: id)
+    }
+
+    /// Whether pictures and rounds are put elsewhere on the board of the window `id` now.
+    func arrangesBoard(in id: WindowID) -> Bool {
+        routing.arrangesBoard(in: id)
+    }
+
+    /// Whether typing a name for a sheet starts in the window `id` now.
+    func namesSheets(in id: WindowID) -> Bool {
+        routing.namesSheets(in: id)
+    }
+
+    func say(_ news: WindowNews, on id: WindowID) {
+        perform([.window(.say(news, on: id))])
+    }
+
     func copyBoardPath(of id: WindowID?) {
-        guard let board = routing.board(in: id) else { return }
+        if let board = routing.board(in: id) { _ = copy(board.filePath) }
+    }
+
+    /// Puts `text` on the clipboard in place of what is there. False when the clipboard did not take it.
+    func copy(_ text: String) -> Bool {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(board.filePath, forType: .string)
+        return NSPasteboard.general.setString(text, forType: .string)
     }
 
     func revealBoard(of id: WindowID?) {
@@ -187,10 +413,10 @@ final class AppCoordinator {
     /// the share button of the window's controls when it was pressed and still shows, or else above the middle of the
     /// window's bottom edge. One PNG at a time for a window.
     func share(_ id: WindowID, fromControls: Bool) {
-        guard routing.startsShare(of: id) else { return }
+        guard routing.startsShare(of: id), let sheet = boards[id]?.picturedSheet else { return }
         let folder = ShareFolder()
         shareFolders.append(folder)
-        perform(routing.picture(of: id, for: .share(folder, fromControls: fromControls)))
+        perform(routing.picture(of: id, showing: sheet, for: .share(folder, fromControls: fromControls)))
     }
 
     private func offer(_ picture: URL, in folder: ShareFolder, on id: WindowID, fromControls: Bool) {
@@ -213,25 +439,37 @@ final class AppCoordinator {
     /// The app is about to end, and no PNG is being written: a quit waits for one. The folders of the shares go.
     func willQuit() {
         for folder in shareFolders { folder.remove() }
+        frontBoards = []
+        unseen = nil
     }
 
     /// Does what the window `id` offered beside what it says.
     func take(_ offer: NewsOffer, on id: WindowID) {
         switch offer {
         case .addAgain: perform(routing.addAgain(on: id))
-        case .saveAs: showCopyPanel(on: id)
+        case .saveAs: saveAs(id)
         case .reveal(let url): reveal(url)
-        case .retry: perform(routing.readAgain(id))
+        case .retry, .reload: perform(routing.readAgain(id))
+        case .cancel: say(.edited, on: id)
+        case .skip(let step, let entry):
+            boards[id]?.skip(step, of: entry)
+            say(.edited, on: id)
         }
     }
 
     func read(_ reading: Result<BoardSnapshot, TackError>, by watch: WatchGeneration, in id: WindowID, status: BoardStatus) {
+        if case .success(let snapshot) = reading, status.problem == nil {
+            unseen?.read(
+                snapshot.board.revision, in: snapshot.folderID, on: id,
+                claims: snapshot.board.comments.batches.compactMap(\.claimedRevision), looking: activeWindow() == id)
+        }
         perform(routing.read(reading, by: watch, in: id, status: status))
     }
 
-    /// Whether the window `id`, asked to close, closes now; a temporary board's closes once its question is
-    /// answered.
+    /// Whether the window `id`, asked to close, closes now: once what is being typed in it is written, and not when that
+    /// is refused or a stroke is left to review; a temporary board's closes once its question is answered.
     func shouldClose(_ id: WindowID) -> Bool {
+        guard boards[id]?.commitAll() ?? true else { return false }
         switch routing.close(id) {
         case .now:
             return true
@@ -242,6 +480,8 @@ final class AppCoordinator {
     }
 
     func closed(_ id: WindowID) {
+        unseen?.closed(id)
+        frontBoards.removeAll { $0 == id }
         blankBoards[id] = nil
         boards[id] = nil
         problems[id] = nil
@@ -291,6 +531,12 @@ final class AppCoordinator {
         case .open(let opening):
             run(on: lookups) { opening.perform() } then: { $0.perform($0.routing.opened($1, active: NSApp.isActive)) }
         case .write(let operation):
+            switch operation.work {
+            case .add(let drop), .addAgain(let drop):
+                let window = boards.keys.first { routing.board(in: $0) == operation.draft.boardURL }
+                if let window { boards[window]?.adding(drop) }
+            case .save, .copy, .trash: break
+            }
             run(on: writes) { operation.perform(movingToTrash: moveToTrash) } then: {
                 $0.perform($0.routing.completed($1, key: $0.activeWindow()))
             }
@@ -298,6 +544,45 @@ final class AppCoordinator {
             run(on: writes) { copy.perform() } then: { $0.perform($0.routing.copied($1, key: $0.activeWindow())) }
         case .picture(let picture):
             run(on: writes) { picture.perform() } then: { $0.perform($0.routing.pictured($1)) }
+        case .change(let write):
+            unseen?.writes(on: write.window)
+            run(on: writes) { write.perform() } then: { $0.perform($0.routing.changed($1)) }
+        case .changed(let change, let outcome, let id):
+            if case .failure = outcome { unseen?.wroteNothing(on: id) }
+            boards[id]?.ended(change, outcome)
+        case .edit(let write):
+            boards[write.window]?.writing(write)
+            unseen?.writes(on: write.window)
+            run(on: writes) { write.perform() } then: { $0.perform($0.routing.edited($1)) }
+        case .edited(let edit, let outcome, let id):
+            if case .failure = outcome { unseen?.wroteNothing(on: id) }
+            boards[id]?.ended(edit, outcome)
+        case .send(let write):
+            unseen?.writes(on: write.window)
+            boards[write.window]?.sends()
+            run(on: writes) { write.perform() } then: { $0.perform($0.routing.sent($1)) }
+        case .sent(let outcome, let id):
+            if case .failure = outcome { unseen?.wroteNothing(on: id) }
+            boards[id]?.sent(outcome)
+        case .dropped(let pieces, let id):
+            boards[id]?.dropped(pieces)
+        case .add(let write):
+            boards[write.window]?.adding(write)
+            unseen?.writes(on: write.window)
+            run(on: writes) { write.perform() } then: { $0.perform($0.routing.added($1)) }
+        case .added(let outcome, let folder, let id):
+            if case .refused = outcome { unseen?.wroteNothing(on: id) }
+            boards[id]?.added(outcome, in: folder)
+        case .convert(let paste):
+            run(on: lookups) { paste.perform() } then: { $0.perform($0.routing.converted($1, active: NSApp.isActive)) }
+        case .discard(let file):
+            writes.async { file.remove() }
+        case .saveAgain(let id):
+            save(id)
+        case .saveAsAgain(let id):
+            saveAs(id)
+        case .closeAgain(let id):
+            if shouldClose(id) { close(window(of: id)) }
         case .offer(let picture, let folder, let id, let fromControls):
             offer(picture, in: folder, on: id, fromControls: fromControls)
         case .scan(let scan):
@@ -339,24 +624,29 @@ final class AppCoordinator {
             }
         case .showBlankBoard(let id, let key):
             let blankBoard = BlankBoardWindowController(id: id, coordinator: self)
+            blankBoard.window.setFrame(steppedFrame(blankBoard.window.frame), display: false)
             blankBoards[id] = blankBoard
             bringForward(blankBoard.window, key: key)
         case .restore(let id):
             window(of: id).deminiaturize(nil)
-        case .openBoard(let id, let path, let watch, let frameOf, let key):
-            let frame = frameOf.map { BoardWindowFrame.unlessSaved(window(of: $0).frame) }
-            showBoard(id, at: path, isTemporary: false, watch: watch, frame: frame, key: key)
-        case .openDraft(let id, _, let path, let watch, let frameOf, let key):
-            let frame = frameOf.map { BoardWindowFrame.always(window(of: $0).frame) }
-            showBoard(id, at: path, isTemporary: true, watch: watch, frame: frame, key: key)
+        case .openBoard(let id, let path, let watch, let screenOf, let key):
+            unseen?.opened(id, inBackground: !key)
+            showBoard(id, at: path, isTemporary: false, watch: watch, place: .last(orFilling: openingScreen(of: screenOf.map(window(of:)))), key: key)
+        case .openDraft(let id, _, let path, let watch, let screenOf, let key):
+            showBoard(id, at: path, isTemporary: true, watch: watch, place: .last(orFilling: openingScreen(of: screenOf.map(window(of:)))), key: key)
         case .replace(let draft, let id, let path, let watch, let key):
+            unseen?.opened(id, inBackground: false)
             let replaced = window(of: draft)
-            showBoard(id, at: path, isTemporary: false, watch: watch, frame: .always(replaced.frame), key: key)
+            showBoard(
+                id, at: path, isTemporary: false, watch: watch, place: .exactly(replaced.frame),
+                replacing: boards[draft]?.handOver(), key: key)
             close(replaced)
         case .watchAgain(let id, let watch):
             guard let controller = boards[id] else { preconditionFailure("board window \(id) is not open") }
             controller.watchBoard(watch)
         case .orderFront(let id, let key):
+            if boards[id] != nil { cameToFront(id) }
+            unseen?.broughtForward(id, inBackground: !key && activeWindow() != id)
             bringForward(window(of: id), key: key)
         case .close(let id):
             close(window(of: id))
@@ -365,6 +655,7 @@ final class AppCoordinator {
         case .refuse(let refusal, let id):
             messages(of: id).show(refusal.message, details: refusal.details, offers: [], kind: .failure) { _ in }
         case .say(let news, let id):
+            if boards[id]?.saysInPlace(news) == true { return }
             let messages = messages(of: id)
             guard let message = news.message else { return messages.clear() }
             messages.show(message, details: news.details, offers: news.offers, kind: news.kind) { [weak self] in self?.take($0, on: id) }
@@ -374,7 +665,7 @@ final class AppCoordinator {
             let problem = ProblemWindow(message: message) { [weak self] in self?.closed(id) }
             problems[id] = problem
             bringForward(problem.window, key: false)
-        case .offerRecovery, .draft:
+        case .offerRecovery, .draft, .add:
             preconditionFailure("AppRouting takes \(effect) itself")
         }
     }
@@ -387,13 +678,32 @@ final class AppCoordinator {
         runOnWorker(on: queue, work) { then(self, $0) }
     }
 
+    /// Shows the board at `path` in the window `id`, beside the boards' windows open. A window that opens at a frame
+    /// whatever its board has saved takes another's place, and opens exactly there; `replaced` is what that one
+    /// hands over, when it showed the same board.
     private func showBoard(
-        _ id: WindowID, at path: String, isTemporary: Bool, watch: WatchGeneration, frame: BoardWindowFrame?, key: Bool
+        _ id: WindowID, at path: String, isTemporary: Bool, watch: WatchGeneration, place: BoardWindowPlace,
+        replacing replaced: HandedOver? = nil, key: Bool
     ) {
         let board = BoardWindowController(
-            id: id, boardPath: path, isTemporary: isTemporary, watch: watch, frame: frame, coordinator: self)
+            id: id, boardPath: path, isTemporary: isTemporary, watch: watch, place: place, replacing: replaced, coordinator: self)
+        switch place {
+        case .exactly:
+            break
+        case .last:
+            // Bench mode's windows lie on top of each other, each as large as the screen.
+            if BenchSession.shared == nil { board.stepAside(to: steppedFrame(board.window.frame)) }
+        }
         boards[id] = board
+        cameToFront(id)
+        if takesRequests, !isTemporary { findProject(of: id, at: path) }
         bringForward(board.window, key: key)
+    }
+
+    /// Where a window that would open at `frame` opens beside the boards' windows open. The blank board is none of
+    /// them: it closes once a board shows.
+    private func steppedFrame(_ frame: NSRect) -> NSRect {
+        openingFrame(frame, besides: boards.values.map(\.window.frame), on: NSScreen.screens.map(\.visibleFrame))
     }
 
     /// Closes `window`, and first the sheet on it, which nothing is to come of.
@@ -651,6 +961,22 @@ func bringForward(_ window: NSWindow, key: Bool) {
         window.makeKeyAndOrderFront(nil)
     } else {
         window.orderFrontRegardless()
+    }
+}
+
+/// The panel asks about replacement after this call and may still append the extension.
+/// Only an OK from this panel passes its choice on to the writer.
+@MainActor
+private final class PNGChoice: NSObject, NSOpenSavePanelDelegate {
+    private(set) var replacement: PNGReplacement?
+
+    func panel(_ sender: Any, userEnteredFilename filename: String, confirmed okFlag: Bool) -> String? {
+        replacement = nil
+        guard okFlag, let folder = (sender as? NSSavePanel)?.directoryURL else { return filename }
+        var url = folder.appending(component: filename, directoryHint: .notDirectory)
+        if url.pathExtension.lowercased() != "png" { url.appendPathExtension("png") }
+        replacement = PNGReplacement(at: url)
+        return filename
     }
 }
 

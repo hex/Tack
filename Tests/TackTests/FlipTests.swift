@@ -5,7 +5,7 @@ import Testing
 /// The view is 800 x 600 points at 1 device pixel per point, so its centre is device point (400, 300).
 /// A camera at scale 1 with offset (400 - x, 300 - y) puts scene point (x, y) at the centre.
 private let plain = Viewport(size: ViewSize(width: 800, height: 600), backingScale: 1)
-private let cells = CellGrid(layout: BoardLayout(board: SmallBoard().board))
+private let cells = CellGrid(layout: BoardLayout(rounds: SmallBoard().rounds))
 
 private func centred(on x: Double, _ y: Double) -> Camera {
     Camera(scale: 1, offset: DevicePoint(x: 400 - x, y: 300 - y))
@@ -61,7 +61,7 @@ func flipAtTheBoardEdge() {
     #expect(flip(.down, from: 50, 700) == nil)
     #expect(flip(.right, from: 430, 700) == nil)
     // An empty board has no cells.
-    let empty = CellGrid(layout: BoardLayout(board: .empty))
+    let empty = CellGrid(layout: BoardLayout(rounds: []))
     #expect(centred(on: 0, 0).flipped(.right, cells: empty, in: plain) == nil)
 }
 

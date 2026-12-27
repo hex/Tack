@@ -71,9 +71,12 @@ private struct MarkFixture {
         try json(tack("list", "b.tack", in: folder).stdout)
     }
 
+    /// The board's one sheet, as receipts and list name it.
+    let sheet = ["id": "s-00000000-0000-4000-8000-000000000000", "name": "Sheet 1"]
+
     /// The receipt of a mark that leaves the board at `revision`.
     func ok(_ revision: Int, _ ids: [String]) -> NSObject {
-        ["board": board, "revision": revision, "ids": ids] as NSDictionary
+        ["board": board, "revision": revision, "sheet": sheet, "ids": ids] as NSDictionary
     }
 
     /// The round holding the panel `panel`, whose cell starts `y` px down the board.
@@ -93,7 +96,7 @@ private struct MarkFixture {
         _ revision: Int, _ marks: [[String: Any]], height: Int = 148, moreRounds: [[String: Any]] = []
     ) -> NSObject {
         [
-            "board": board, "revision": revision, "bounds": ["x": 0, "y": 0, "width": 200, "height": height],
+            "board": board, "revision": revision, "sheet": sheet, "bounds": ["x": 0, "y": 0, "width": 200, "height": height],
             "rounds": [roundListed(round, panel, y: 0)] + moreRounds, "marks": marks,
         ] as NSDictionary
     }
@@ -126,7 +129,7 @@ private func expectRefusal(
     #expect(try fileBytes(boardFile) == before, sourceLocation: sourceLocation)
 }
 
-@Test("A format 1 board is refused: this version of Tack reads format 2 only")
+@Test("A format 1 board is refused: this version of Tack reads formats 2 and 3 only")
 func formatOneIsRefused() throws {
     let folder = try TemporaryFolder()
     #expect(try tack("new", "b.tack", in: folder).status == 0)
@@ -135,7 +138,7 @@ func formatOneIsRefused() throws {
     try formatOne.write(to: URL(fileURLWithPath: boardFile))
     try expectRefusal(
         tack("list", "b.tack", in: folder), "unsupported-format",
-        "\(boardFile) has format 1; this version of Tack reads format 2 only", boardFile: boardFile, before: formatOne)
+        "\(boardFile) has format 1; this version of Tack reads formats 2 and 3 only", boardFile: boardFile, before: formatOne)
 }
 
 @Test("Marks on the board and on a panel are kept as sent with their styles filled in, and list gives them back")
@@ -143,7 +146,8 @@ func marksRoundTrip() throws {
     let fixture = try MarkFixture { folder in
         let empty = try tack("list", "b.tack", in: folder)
         #expect(try json(empty.stdout) == [
-            "board": folder.path("b.tack"), "revision": 0, "bounds": ["x": 0, "y": 0, "width": 0, "height": 0],
+            "board": folder.path("b.tack"), "revision": 0, "sheet": ["id": "s-00000000-0000-4000-8000-000000000000", "name": "Sheet 1"],
+            "bounds": ["x": 0, "y": 0, "width": 0, "height": 0],
             "rounds": [], "marks": [],
         ] as NSDictionary)
     }
@@ -158,8 +162,7 @@ func marksRoundTrip() throws {
     #expect(result.stderr == "")
     #expect(try json(result.stdout) == fixture.ok(2, [markA, markB, markC, markD, markE, markF, markG]))
     #expect(try fixture.list() == fixture.listed(2, marks))
-    let stored = try #require(try json(String(decoding: fileBytes(fixture.boardFile), as: UTF8.self)) as? NSDictionary)
-    #expect(stored["marks"] as? NSArray == marks as NSArray)
+    #expect(try StoredBoard(fixture.boardFile).sheet["marks"] as? NSArray == marks as NSArray)
 }
 
 @Test("One batch read from stdin creates, replaces and deletes in op order, each op seeing the ones before it, as one revision")
@@ -235,7 +238,7 @@ func addKeepsMarks() throws {
     #expect(round != fixture.round)
     #expect(panel != fixture.panel)
     #expect(receipt == [
-        "board": fixture.board, "revision": 3, "round": round,
+        "board": fixture.board, "revision": 3, "sheet": fixture.sheet, "round": round,
         "panels": [["id": panel, "label": "Front", "image": fixture.image]],
     ] as NSDictionary)
     #expect(try fixture.list() == fixture.listed(3, marks, height: 376, moreRounds: [fixture.roundListed(round, panel, y: 228)]))
@@ -406,9 +409,8 @@ func markTargetsRoundTrip() throws {
         let result = try fixture.mark(revision: revision, [request])
         try #require(result.status == 0, "\(result.stderr)")
         let listed = try #require(try fixture.list() as? NSDictionary)
-        let stored = try #require(try JSONSerialization.jsonObject(with: fileBytes(fixture.boardFile)) as? NSDictionary)
         #expect(listed["marks"] as? NSArray == [expected] as NSArray)
-        #expect(stored["marks"] as? NSArray == [expected] as NSArray)
+        #expect(try StoredBoard(fixture.boardFile).sheet["marks"] as? NSArray == [expected] as NSArray)
     }
 }
 
@@ -816,6 +818,9 @@ func numericColorAndFillCorrectionsFitOnRetry() throws {
 func markFlushWarnsBeforeRetry() {
     let failure = TackError.io(operation: "flush", path: "/work/b.tack", errno: EIO)
     #expect(failure.markMessage(boardPath: "/work/b.tack") == "flush /work/b.tack: Input/output error. Run tack list '/work/b.tack' and compare records before retrying.")
+    let step = SheetTarget.named(SheetName("Bob's step")!)
+    #expect(failure.markMessage(boardPath: "/work/b.tack", sheet: step) == "flush /work/b.tack: Input/output error. Run tack list '/work/b.tack' --sheet 'Bob'\\''s step' and compare records before retrying.")
+    #expect(failure.markMessage(boardPath: "/work/b.tack", sheet: .id(.initial)) == "flush /work/b.tack: Input/output error. Run tack list '/work/b.tack' --sheet-id s-00000000-0000-4000-8000-000000000000 and compare records before retrying.")
     #expect(failure.message == "flush /work/b.tack: Input/output error")
 }
 

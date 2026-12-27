@@ -365,7 +365,7 @@ func settle(_ overlay: inout TestOverlay, camera: Camera, viewport: Viewport) ->
 func show(_ readings: [Reading], status: inout BoardStatus, overlay: inout TestOverlay) -> [ShowAction] {
     readings.compactMap { reading in
         guard case .board(let fit) = status.apply(reading) else { return nil }
-        return overlay.accept(status.shown!, fit: fit)
+        return overlay.accept(status.shownSheet!, of: status.shown!, fit: fit)
     }
 }
 
@@ -505,15 +505,15 @@ func marksOnlyKeepsImageWork() throws {
     // Revision 5 spells the label with other bytes for the same letter, e and a combining accent
     // for é: the canvas is asked to lay the board out and load it, not only to change its marks.
     let boardFile = folder.path("o.tack") + "/board.json"
-    var document = try #require(try JSONSerialization.jsonObject(with: fileBytes(boardFile)) as? [String: Any])
-    var rounds = try #require(document["rounds"] as? [[String: Any]])
+    var stored = try StoredBoard(boardFile)
+    var rounds = try #require(stored.sheet["rounds"] as? [[String: Any]])
     var panels = try #require(rounds[0]["panels"] as? [[String: Any]])
     #expect(panels[0]["label"] as? String == "\u{e9}")
     panels[0]["label"] = "e\u{301}"
     rounds[0]["panels"] = panels
-    document["rounds"] = rounds
-    document["revision"] = 5
-    try replaceBoardFile(in: folder.path("o.tack"), with: JSONSerialization.data(withJSONObject: document))
+    stored.sheet["rounds"] = rounds
+    stored.revision = 5
+    try replaceBoardFile(in: folder.path("o.tack"), with: stored.json())
     #expect(try showUntil(Revision(5)).map(layOutFits) == [false])
     #expect(status.board?.rounds[0].panels[0].label.map { Array($0.utf8) } == [0x65, 0xCC, 0x81])
 }
@@ -845,12 +845,12 @@ func layoutChangeClearsOldTiles() throws {
     // Revision 4 holds the same folder, panels, images and marks, its panels in reverse order: M's
     // panel moves from (0, 48) to (180, 48).
     let boardFile = board + "/board.json"
-    var document = try #require(try JSONSerialization.jsonObject(with: fileBytes(boardFile)) as? [String: Any])
-    var rounds = try #require(document["rounds"] as? [[String: Any]])
+    var stored = try StoredBoard(boardFile)
+    var rounds = try #require(stored.sheet["rounds"] as? [[String: Any]])
     rounds[0]["panels"] = try #require(rounds[0]["panels"] as? [Any]).reversed() as [Any]
-    document["rounds"] = rounds
-    document["revision"] = 4
-    try replaceBoardFile(in: board, with: JSONSerialization.data(withJSONObject: document))
+    stored.sheet["rounds"] = rounds
+    stored.revision = 4
+    try replaceBoardFile(in: board, with: stored.json())
     let shownFour = try showUntil(Revision(4))
     #expect(shownFour.map(layOutFits) == [false])
     guard case .layOut(let layout, _)? = shownFour.first else { throw ReadingTimedOut(seen: applied) }
@@ -907,7 +907,7 @@ func refusedTileKeepsCompleteOverlay() throws {
         return show(fresh, status: &status, overlay: &overlay)
     }
     _ = try showUntil(Revision(1))
-    #expect(status.board.map { BoardLayout(board: $0).bounds.size.width } == 148_096)
+    #expect(status.board.map { BoardLayout(rounds: $0.rounds).bounds.size.width } == 148_096)
 
     // At 32x a cell is 480 / 32 = 15 scene pixels: a 480 x 960 view at the origin needs two, one above
     // the other. Each bitmap reaches 16 / 32 = 0.5 past its cell.

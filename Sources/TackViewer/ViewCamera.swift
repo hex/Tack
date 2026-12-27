@@ -20,6 +20,9 @@ public struct ViewCamera: Sendable {
         /// Previous Panel or Next Panel, from the panel a glide is heading to. A glide carries on, as it does
         /// for an arrow key.
         case step(PanelStep)
+        /// What an arrow key selected: the board moves until `rect` of it is in `area` of the view, from where a glide is
+        /// heading to. A glide carries on.
+        case reveal(rect: SceneRect, area: ViewRect)
         /// A mouse wheel step: glides to `factor` times the scale, about `at`.
         case notch(factor: Double, at: ViewPoint)
         /// Actual Size: glides to one image pixel per device pixel, about the view's centre.
@@ -63,10 +66,35 @@ public struct ViewCamera: Sendable {
         motion.jump(to: camera)
     }
 
+    /// Starts at `camera`, at rest, on another sheet or on one that gets its first images. Input not yet applied was for
+    /// what the view showed before, and is dropped.
+    public mutating func start(at camera: Camera) {
+        inputs.removeAll()
+        motion.jump(to: camera)
+    }
+
+    /// Applies the input received since the last frame, in order, and moves straight to where the camera comes to
+    /// rest, which it returns: where the view leaves the sheet it shows. `bounds` and `cells` are that sheet's.
+    public mutating func settle(in viewport: Viewport, bounds: SceneRect, cells: CellGrid) -> Camera {
+        applyInputs(at: lastPresented, in: viewport, bounds: bounds, cells: cells)
+        motion.jump(to: motion.target)
+        return motion.target
+    }
+
     /// Applies the input received since the last frame, in order, for a frame that reaches the screen
     /// at `time`, and returns the camera that frame draws. `bounds` and `cells` are the board's on
-    /// screen.
-    public mutating func frame(at time: MediaTime, in viewport: Viewport, bounds: SceneRect, cells: CellGrid) -> Camera {
+    /// screen. With Reduce Motion the first frame shows the end of the glide.
+    public mutating func frame(
+        at time: MediaTime, in viewport: Viewport, bounds: SceneRect, cells: CellGrid, reduceMotion: Bool = false
+    ) -> Camera {
+        applyInputs(at: time, in: viewport, bounds: bounds, cells: cells)
+        if reduceMotion { motion.finishGlide() }
+        lastPresented = time
+        return motion.camera(at: time)
+    }
+
+    /// Applies the input received since the last frame, in order; a glide it starts starts at `time`.
+    private mutating func applyInputs(at time: MediaTime, in viewport: Viewport, bounds: SceneRect, cells: CellGrid) {
         let limits = ZoomLimits(fitting: bounds, in: viewport)
         for input in inputs {
             switch input {
@@ -78,6 +106,8 @@ public struct ViewCamera: Sendable {
                 motion.flip(direction, cells: cells, in: viewport)
             case .step(let step):
                 motion.step(step, cells: cells, in: viewport)
+            case .reveal(let rect, let area):
+                motion.pan(by: motion.target.pan(toReveal: rect, in: area, of: viewport), in: viewport)
             case .notch(let factor, let point):
                 motion.zoom(by: factor, at: point, in: viewport, limits: limits, time: time)
             case .actualSize:
@@ -87,8 +117,6 @@ public struct ViewCamera: Sendable {
             }
         }
         inputs.removeAll()
-        lastPresented = time
-        return motion.camera(at: time)
     }
 
     /// Whether a glide still moves the camera at `time`. Once it does not, a frame drawn for `time`

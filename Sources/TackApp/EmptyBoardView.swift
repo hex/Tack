@@ -9,21 +9,35 @@ final class EmptyBoardView: NSView {
     /// The side of the icon and the gap below it, in a window with room for them.
     private let side: CGFloat
     private let gap: CGFloat
+    /// The least room between the window's title bar and what the view shows.
+    private let topGap: CGFloat
     private let mosaic = MosaicView()
+    /// The least room between what the view shows and the window's bottom edge where nothing else is there.
+    static let edgeGap: CGFloat = 16
+    /// The least room between what the view shows and the window's bottom edge.
+    var bottomGap = edgeGap {
+        didSet { bottomEdge.constant = -bottomGap }
+    }
+    private lazy var bottomEdge = whole.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -bottomGap)
+    /// The icon and the words, centred together.
+    private let whole = NSLayoutGuide()
     /// The icon and the gap below it, as high as the window lets them be.
     private let room = NSLayoutGuide()
     private let words = NSStackView()
+    private let headline: NSTextField
     private let dragHeadline = emptyBoardHeadline("")
     private let dragLine = emptyBoardLine("")
 
-    init(side: CGFloat, gap: CGFloat, headline: String, line: String?, actions: [NSView]) {
+    init(side: CGFloat, gap: CGFloat, topGap: CGFloat, headline: String, line: String?, actions: [NSView]) {
         self.side = side
         self.gap = gap
+        self.topGap = topGap
+        self.headline = emptyBoardHeadline(headline)
         super.init(frame: .zero)
         autoresizingMask = [.width, .height]
         mosaic.autoresizingMask = [.width, .height]
         addSubview(mosaic)
-        for view in [emptyBoardHeadline(headline)] + (line.map { [emptyBoardLine($0)] } ?? []) + actions {
+        for view in [self.headline] + (line.map { [emptyBoardLine($0)] } ?? []) + actions {
             words.addArrangedSubview(view)
         }
         // The lines are close, and what to do stands apart from them.
@@ -33,8 +47,6 @@ final class EmptyBoardView: NSView {
         let dragWords = NSStackView(views: [dragHeadline, dragLine])
         dragWords.spacing = 6
         addLayoutGuide(room)
-        /// The icon and the words, centred together.
-        let whole = NSLayoutGuide()
         addLayoutGuide(whole)
         for stack in [words, dragWords] {
             stack.orientation = .vertical
@@ -51,8 +63,8 @@ final class EmptyBoardView: NSView {
         let centre = whole.centerYAnchor.constraint(equalTo: centerYAnchor)
         centre.priority = .dragThatCannotResizeWindow - 1
         let edges = [
-            whole.topAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.topAnchor, constant: 8),
-            whole.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -16),
+            whole.topAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.topAnchor, constant: topGap),
+            bottomEdge,
         ]
         for edge in edges { edge.priority = .dragThatCannotResizeWindow }
         NSLayoutConstraint.activate(edges + [
@@ -76,10 +88,30 @@ final class EmptyBoardView: NSView {
         super.layout()
         let icon = room.frame.height * side / (side + gap)
         let bottom = room.frame.minY + icon
-        let top = safeAreaInsets.top + 8
+        let top = safeAreaInsets.top + topGap
         mosaic.place(
             icon: CGRect(x: bounds.midX - icon / 2, y: room.frame.minY, width: icon, height: icon),
             slotsIn: CGRect(x: 24, y: top, width: bounds.width - 48, height: bottom - top))
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, !isHiddenOrHasHiddenAncestor { mosaic.enter() } else { mosaic.settle() }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        mosaic.enter()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        mosaic.settle()
+    }
+
+    /// Says `text` as the board's headline from now on.
+    func say(_ text: String) {
+        headline.stringValue = text
     }
 
     /// Shows what a drop of the drag over the board would do, with a slot for each of the `images` it would add, or
@@ -110,12 +142,11 @@ private func emptyBoardLine(_ text: String) -> NSTextField {
     return line
 }
 
-/// `command` as a line to type in Terminal, beside `copy`, the button that copies it.
+/// `text`, a command, as a line to type in Terminal, beside `copy`, the button that copies it.
 @MainActor
-func commandLine(_ command: String, copy: NSButton) -> NSView {
+func commandLine(_ text: WrappingLabel, copy: NSButton) -> NSView {
     let prompt = NSTextField(labelWithString: "$")
     prompt.textColor = .tertiaryLabelColor
-    let text = WrappingLabel(command)
     // A long path is shown whole, as it is copied.
     text.lineBreakMode = .byCharWrapping
     for field in [prompt, text] { field.font = .monospacedSystemFont(ofSize: 12, weight: .regular) }

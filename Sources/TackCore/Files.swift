@@ -41,6 +41,41 @@ func readToEnd(_ descriptor: Int32, path: String) throws(TackError) -> Data {
     }
 }
 
+/// A file's or folder's identity: its device and inode. A folder deleted and made again at the same path is
+/// another folder.
+public struct FileID: Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(device: dev_t, inode: ino_t) {
+        self.device = device
+        self.inode = inode
+    }
+
+    public init(_ info: stat) {
+        self.init(device: info.st_dev, inode: info.st_ino)
+    }
+
+    /// The identity of the file `descriptor` is open on. Errors name `path`.
+    init(of descriptor: Int32, path: String) throws(TackError) {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw .io(operation: "stat", path: path, errno: errno) }
+        self.init(info)
+    }
+
+    /// Fails unless `path`, a board's, leads to this folder, links followed: with board-not-found when it leads
+    /// nowhere or to another one, as when a link to it was switched, and with io "open" when it cannot be looked
+    /// up. Errors name `path`.
+    public func confirmBoard(at path: String) throws(TackError) {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            let failure = errno
+            throw failure == ENOENT ? .boardNotFound(path: path) : .io(operation: "open", path: path, errno: failure)
+        }
+        guard FileID(info) == self else { throw .boardNotFound(path: path) }
+    }
+}
+
 /// What the entry a name has in a folder is, set against a file or folder this library made.
 enum EntryCheck: Equatable {
     /// The entry is the one made.

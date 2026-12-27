@@ -36,6 +36,18 @@ public struct Camera: Hashable, Sendable {
             y: offset.y + vector.dy * viewport.backingScale))
     }
 
+    /// How far to move the board for `rect` to lie in `area` of the view, and no further: not at all when it does, and when
+    /// it is larger than `area`, up to where it fills that.
+    func pan(toReveal rect: SceneRect, in area: ViewRect, of viewport: Viewport) -> ViewVector {
+        func distance(_ start: Double, _ end: Double, _ least: Double, _ most: Double) -> Double {
+            let (toStart, toEnd) = (least - start, most - end)
+            // Of the two, one brings its start to the area's and the other its end: between them it is in view as far as it can be.
+            return min(max(0, min(toStart, toEnd)), max(toStart, toEnd))
+        }
+        let (from, to) = (viewPoint(of: rect.origin, in: viewport), viewPoint(of: ScenePoint(x: rect.maxX, y: rect.maxY), in: viewport))
+        return ViewVector(dx: distance(from.x, to.x, area.x, area.maxX), dy: distance(from.y, to.y, area.y, area.maxY))
+    }
+
     /// Scales by `factor` within `limits`, keeping the scene point under `point` under it. A camera
     /// already outside the limits (the window grew, or moved to a denser screen) widens them to its own
     /// scale, so a zoom never moves the scale against its direction.
@@ -51,10 +63,10 @@ public struct Camera: Hashable, Sendable {
     }
 
     /// The whole of `bounds`, as large as fits inside a `fitMargin` margin but no larger than
-    /// `maximumScale`, centred in the view. An empty board puts the scene origin at the view's centre
-    /// at scale 1.
+    /// `maximumScale`, centred in the part of the view that nothing covers. An empty board puts the scene
+    /// origin at that part's centre at scale 1.
     public static func fitting(_ bounds: SceneRect, in viewport: Viewport) -> Camera {
-        let center = viewport.devicePoint(viewport.center)
+        let center = viewport.devicePoint(viewport.uncoveredCenter)
         let middle = ScenePoint(x: bounds.minX + bounds.size.width / 2, y: bounds.minY + bounds.size.height / 2)
         return Camera(scale: min(fitScale(bounds, in: viewport), maximumScale), keeping: middle, at: center)
     }
@@ -62,8 +74,8 @@ public struct Camera: Hashable, Sendable {
     static func fitScale(_ bounds: SceneRect, in viewport: Viewport) -> Double {
         guard bounds.size.width > 0, bounds.size.height > 0 else { return 1 }
         let margin = 2 * fitMargin * viewport.backingScale
-        let width = max(viewport.deviceWidth - margin, 1)
-        let height = max(viewport.deviceHeight - margin, 1)
+        let width = max((viewport.size.width - viewport.coveredLeft) * viewport.backingScale - margin, 1)
+        let height = max((viewport.size.height - viewport.coveredTop) * viewport.backingScale - margin, 1)
         return min(width / bounds.size.width, height / bounds.size.height)
     }
 

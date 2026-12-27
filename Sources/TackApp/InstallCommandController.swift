@@ -489,9 +489,7 @@ private final class InstallPanel: NSPanel {
             question.font = .systemFont(ofSize: 13)
             paths.addArrangedSubview(question)
             question.widthAnchor.constraint(equalTo: paths.widthAnchor).isActive = true
-            NSAccessibility.post(
-                element: NSApp as Any, notification: .announcementRequested,
-                userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+            announce(announcement)
         } else {
             words.show(announcement, details: screen.details, offers: []) { _ in }
         }

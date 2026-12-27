@@ -35,6 +35,56 @@ final class TemporaryFolder: Sendable {
     }
 }
 
+/// The JSON of a stored board.json with one sheet, for a test that changes it by hand, past the checks
+/// `tack` makes.
+struct StoredBoard {
+    var revision: Int
+    /// The one sheet's keys: `id`, `name`, `rounds` and `marks`.
+    var sheet: [String: Any]
+
+    init(_ path: String) throws {
+        let document = try #require(try JSONSerialization.jsonObject(with: fileBytes(path)) as? [String: Any])
+        try #require(Set(document.keys) == ["format", "revision", "sheets"] && document["format"] as? Int == 3)
+        let sheets = try #require(document["sheets"] as? [[String: Any]])
+        try #require(sheets.count == 1)
+        revision = try #require(document["revision"] as? Int)
+        sheet = sheets[0]
+    }
+
+    func json() throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["format": 3, "revision": revision, "sheets": [sheet]])
+    }
+}
+
+/// Most tests work on a board with one sheet, whose rounds and marks these give and change.
+extension Board {
+    fileprivate var onlySheet: BoardSheet {
+        precondition(sheets.count == 1, "a test took a board with \(sheets.count) sheets for a board with one")
+        return sheets[0]
+    }
+
+    var rounds: [Round] { onlySheet.rounds }
+    var marks: [Mark] { onlySheet.marks }
+
+    init(revision: Revision, rounds: [Round], marks: [Mark]) {
+        self.init(revision: revision, sheets: [BoardSheet(id: .initial, name: .initial, rounds: rounds, marks: marks)])
+    }
+
+    /// A board nobody commented on.
+    init(revision: Revision, sheets: [BoardSheet]) {
+        self.init(revision: revision, sheets: sheets, comments: Comments())
+    }
+
+    func appending(_ round: Round) -> Board { putting(onlySheet.appending(round)) }
+}
+
+extension MarkOverlay {
+    /// Takes the sheet of a board with one.
+    mutating func accept(_ snapshot: BoardSnapshot, fit: Bool) -> ShowAction {
+        accept(snapshot.board.onlySheet, of: snapshot, fit: fit)
+    }
+}
+
 /// Tests that use a path directly confirm its folder at the call.
 extension Draft {
     func move(to destination: URL) throws(DraftStoreError) -> DraftSaved {
@@ -84,6 +134,11 @@ extension AppRouting {
 
     mutating func copy(_ window: WindowID, to url: URL) -> [AppEffect] {
         copy(window, to: confirmed(url))
+    }
+
+    /// A drop on a window whose board has one sheet, or that shows no board.
+    mutating func drop(_ offer: [OfferedItem], on window: WindowID) -> [AppEffect] {
+        drop(offer, on: window, showing: nil)
     }
 }
 

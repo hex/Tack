@@ -16,13 +16,20 @@ final class GPU {
 
     let device: any MTLDevice
     let queue: any MTLCommandQueue
+    /// The one pipeline whose vertices take their places in the texture.
     let texturePipeline: any MTLRenderPipelineState
     let colorPipeline: any MTLRenderPipelineState
     let labelPipeline: any MTLRenderPipelineState
     let markPipeline: any MTLRenderPipelineState
     let tilePipeline: any MTLRenderPipelineState
+    /// The format of what is drawn over other layers: its values are blended as they are, as Core Animation blends its own.
+    nonisolated static let overlayPixelFormat = MTLPixelFormat.bgra8Unorm
+    /// Made when the icon's tiles first come in, and kept.
+    private(set) lazy var liquidPipeline = makePipeline(
+        device: device, library: library, fragment: "liquidFragment", format: Self.overlayPixelFormat)
     /// Made when a placeholder is first drawn, and kept.
     private(set) lazy var tileArt = TileArt(device: device)
+    private let library: any MTLLibrary
     private let samplers: [Sampling: any MTLSamplerState]
 
     private init() {
@@ -36,7 +43,8 @@ final class GPU {
         }
         self.device = device
         self.queue = queue
-        texturePipeline = makePipeline(device: device, library: library, fragment: "textureFragment")
+        self.library = library
+        texturePipeline = makePipeline(device: device, library: library, vertex: "mappedQuadVertex", fragment: "textureFragment")
         colorPipeline = makePipeline(device: device, library: library, fragment: "colorFragment")
         labelPipeline = makePipeline(device: device, library: library, fragment: "labelFragment")
         markPipeline = makePipeline(device: device, library: library, fragment: "markFragment")
@@ -132,14 +140,17 @@ struct TileArt {
     }
 }
 
-private func makePipeline(device: any MTLDevice, library: any MTLLibrary, fragment: String) -> any MTLRenderPipelineState {
+private func makePipeline(
+    device: any MTLDevice, library: any MTLLibrary, vertex: String = "quadVertex", fragment: String,
+    format: MTLPixelFormat = GPU.drawablePixelFormat
+) -> any MTLRenderPipelineState {
     let descriptor = MTLRenderPipelineDescriptor()
-    descriptor.vertexFunction = library.makeFunction(name: "quadVertex")
+    descriptor.vertexFunction = library.makeFunction(name: vertex)
     descriptor.fragmentFunction = library.makeFunction(name: fragment)
     precondition(descriptor.vertexFunction != nil && descriptor.fragmentFunction != nil,
-                 "Shaders.metal defines quadVertex and \(fragment)")
+                 "Shaders.metal defines \(vertex) and \(fragment)")
     let attachment = descriptor.colorAttachments[0]!
-    attachment.pixelFormat = GPU.drawablePixelFormat
+    attachment.pixelFormat = format
     // Premultiplied alpha over what is already drawn.
     attachment.isBlendingEnabled = true
     attachment.sourceRGBBlendFactor = .one

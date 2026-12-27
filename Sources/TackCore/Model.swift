@@ -142,28 +142,122 @@ public struct Panel: Hashable, Sendable {
     public let image: ImageRef
     public let size: PixelSize
 
-    public init(id: PanelID, label: String?, image: ImageRef, size: PixelSize) {
+    /// The top left of the label band in sheet pixels, absent on the grid.
+    public let position: SheetPosition?
+
+    /// The part of the original shown on the sheet, its orientation and its displayed size.
+    public let transform: PictureTransform
+
+    public init(
+        id: PanelID, label: String?, image: ImageRef, size: PixelSize, position: SheetPosition? = nil,
+        transform: PictureTransform? = nil
+    ) {
+        precondition(transform == nil || transform?.source == size, "a transform belongs to its original image")
         precondition(label != "", "a panel label is absent or non-empty")
         self.id = id
         self.label = label
         self.image = image
         self.size = size
+        self.position = position
+        // Every original fits at unit scale.
+        self.transform = transform ?? (try! PictureTransform(source: size))
     }
+
+    func transformed(by transform: PictureTransform) -> Panel {
+        Panel(id: id, label: label, image: image, size: size, position: position, transform: transform)
+    }
+
+    func placed(at position: SheetPosition?) -> Panel {
+        Panel(id: id, label: label, image: image, size: size, position: position, transform: transform)
+    }
+}
+
+/// A picture or a round of a sheet.
+public enum BoardObject: Hashable, Sendable {
+    case picture(PanelID)
+    case round(RoundID)
+
+    /// Its id as board.json has it.
+    public var id: String {
+        switch self {
+        case .picture(let id): id.rawValue
+        case .round(let id): id.rawValue
+        }
+    }
+}
+
+/// The label of a picture or a round, never empty. Two are the same only byte for byte: strings that compare equal can
+/// spell a letter with other code points, which a font may draw otherwise.
+public struct BoardLabel: Hashable, Sendable, CustomStringConvertible {
+    public let text: String
+
+    public init?(_ text: String) {
+        guard !text.isEmpty else { return nil }
+        self.text = text
+    }
+
+    /// Whether it has no line break and no control character in it.
+    public var isOneLine: Bool { hasNoLineBreakOrControl(text) }
+
+    public var description: String { text }
+
+    public static func == (left: BoardLabel, right: BoardLabel) -> Bool { left.text.utf8.elementsEqual(right.text.utf8) }
+
+    public func hash(into hasher: inout Hasher) {
+        for byte in text.utf8 { hasher.combine(byte) }
+    }
+}
+
+/// Whether `text` holds no line break and no control character.
+private func hasNoLineBreakOrControl(_ text: String) -> Bool {
+    text.unicodeScalars.allSatisfy { ![.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
 }
 
 /// Panels added by one `add`, laid out together in a grid.
 public struct Round: Hashable, Sendable {
     public let id: RoundID
+    /// What the round is called, on one line; absent when it has no label. No picture of the board shows it.
+    public let label: BoardLabel?
     public let columns: ColumnCount
     /// Never empty.
     public let panels: [Panel]
 
-    public init?(id: RoundID, columns: ColumnCount, panels: [Panel]) {
+    public init?(id: RoundID, label: BoardLabel? = nil, columns: ColumnCount, panels: [Panel]) {
+        precondition(label?.isOneLine ?? true, "a round's label is one line")
         guard !panels.isEmpty else { return nil }
         self.id = id
+        self.label = label
         self.columns = columns
         self.panels = panels
     }
+
+    /// The round with `label` as the label of `object`, when that is this round or a picture in it.
+    func labelling(_ object: BoardObject, _ label: BoardLabel?) -> Round {
+        let panels = panels.map { panel in
+            guard object == .picture(panel.id) else { return panel }
+            return Panel(id: panel.id, label: label?.text, image: panel.image, size: panel.size, position: panel.position, transform: panel.transform)
+        }
+        // It has as many panels as before.
+        return Round(id: id, label: object == .round(id) ? label : self.label, columns: columns, panels: panels)!
+    }
+}
+
+/// A label given to a picture or a round by hand, and the one it takes the place of. Nil is no label.
+public struct LabelChange: Hashable, Sendable {
+    public let object: BoardObject
+    public let sheet: SheetID
+    public let from: BoardLabel?
+    public let to: BoardLabel?
+
+    public init(_ object: BoardObject, on sheet: SheetID, from: BoardLabel?, to: BoardLabel?) {
+        self.object = object
+        self.sheet = sheet
+        self.from = from
+        self.to = to
+    }
+
+    /// The change that takes this one back.
+    public var reversed: LabelChange { LabelChange(object, on: sheet, from: to, to: from) }
 }
 
 /// A mark's id: "m-" followed by a lowercase UUID. Tack supplies it when a create omits it.
@@ -328,34 +422,274 @@ public struct Mark: Hashable, Sendable {
     }
 }
 
-/// The board as board.json holds it. Rounds stack top to bottom in order.
-public struct Board: Hashable, Sendable {
-    public let revision: Revision
+/// A sheet's id: "s-" followed by a lowercase UUID.
+public struct SheetID: Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init?(rawValue: String) {
+        guard isPrefixedUUID(rawValue, prefix: "s-") else { return nil }
+        self.rawValue = rawValue
+    }
+
+    /// The id of the first sheet of every board Tack makes, and of the one sheet of a format 2 board.
+    public static let initial = SheetID(rawValue: "s-00000000-0000-4000-8000-000000000000")!
+
+    static func generate() -> SheetID {
+        SheetID(unchecked: "s-" + UUID().uuidString.lowercased())
+    }
+
+    private init(unchecked rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+}
+
+/// A sheet's name: not blank, with no whitespace at either end and no line break or control character
+/// in it. Canonically equivalent names are one name, and case matters.
+public struct SheetName: Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init?(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count == text.unicodeScalars.count, hasNoLineBreakOrControl(text)
+        else { return nil }
+        rawValue = text
+    }
+
+    /// The name of a board's first sheet when its maker gives none, and of the one sheet of a format 2 board.
+    public static let initial = SheetName("Sheet 1")!
+
+    public var description: String { rawValue }
+}
+
+/// Which sheet of a board is meant.
+public enum SheetTarget: Hashable, Sendable {
+    /// The board's one sheet. On a board with several it means none of them.
+    case only
+    case named(SheetName)
+    case id(SheetID)
+}
+
+/// Where an add puts its round.
+public enum AddTarget: Hashable, Sendable {
+    case sheet(SheetTarget)
+    /// A sheet of this name, made for the round in the same transaction and placed after the others.
+    case newSheet(SheetName)
+}
+
+/// The two sides of a sheet in whole scene pixels, each from 0 to `maxSide`.
+public struct SheetSize: Hashable, Sendable {
+    /// The largest side: a `Double`, which the layout's places are, holds every whole number up to it exactly.
+    public static let maxSide = (1 << 53) - 1
+    public static let zero = SheetSize(unchecked: 0, 0)
+
+    public let width: Int
+    public let height: Int
+
+    public init?(width: Int, height: Int) {
+        guard (0...Self.maxSide).contains(width), (0...Self.maxSide).contains(height) else { return nil }
+        self.init(unchecked: width, height)
+    }
+
+    private init(unchecked width: Int, _ height: Int) {
+        self.width = width
+        self.height = height
+    }
+}
+
+/// One sheet of a board. Its rounds stack top to bottom in order.
+public struct BoardSheet: Hashable, Sendable {
+    public let id: SheetID
+    public let name: SheetName
     public let rounds: [Round]
-    /// In layer order, the first drawn first. No two have one id, and each mark on a panel is on one
-    /// of the rounds' panels.
+    /// In layer order, the first drawn first.
     public let marks: [Mark]
+    /// The size the sheet has at least, however little of it its rounds take: it keeps under the marks on the board
+    /// itself the room they had when pictures leave. Zero on a sheet with no such mark.
+    public let minimumSize: SheetSize
 
-    public static let empty = Board(revision: Revision(0), rounds: [], marks: [])
-
-    init(revision: Revision, rounds: [Round], marks: [Mark]) {
-        if !marks.isEmpty {
-            let panels = Set(rounds.flatMap { $0.panels.map(\.id) })
-            precondition(Set(marks.map(\.id)).count == marks.count, "two marks of a board have one id")
-            precondition(marks.allSatisfy { $0.panel.map(panels.contains) ?? true }, "a mark is on a panel the board does not have")
-        }
-        self.revision = revision
+    /// `minimumSize` counts only on a sheet with a mark on the board itself.
+    init(id: SheetID, name: SheetName, rounds: [Round], marks: [Mark], minimumSize: SheetSize = .zero) {
+        self.id = id
+        self.name = name
         self.rounds = rounds
         self.marks = marks
+        self.minimumSize = marks.contains { $0.panel == nil } ? minimumSize : .zero
     }
 
-    /// The board after one transaction that appends `round`, its marks kept.
-    public func appending(_ round: Round) -> Board {
-        Board(revision: revision.next, rounds: rounds + [round], marks: marks)
+    /// Whether nothing is on it: no picture and no mark.
+    public var isEmpty: Bool { rounds.isEmpty && marks.isEmpty }
+
+    /// The sheet with each of these that is given in the place of its own.
+    func with(
+        name: SheetName? = nil, rounds: [Round]? = nil, marks: [Mark]? = nil, minimumSize: SheetSize? = nil
+    ) -> BoardSheet {
+        BoardSheet(
+            id: id, name: name ?? self.name, rounds: rounds ?? self.rounds, marks: marks ?? self.marks,
+            minimumSize: minimumSize ?? self.minimumSize)
     }
 
-    /// The board after one transaction that leaves `marks` as its marks.
-    func replacingMarks(_ marks: [Mark]) -> Board {
-        Board(revision: revision.next, rounds: rounds, marks: marks)
+    /// The sheet as one transaction leaves it that found `before` in its place: on each side that the rounds take less
+    /// of than they did, it stays at least as long as it was.
+    fileprivate func keepingRoom(of before: BoardSheet) -> BoardSheet {
+        guard marks.contains(where: { $0.panel == nil }), rounds != before.rounds else { return self }
+        let (was, now) = (BoardLayout(rounds: before.rounds).bounds.size, BoardLayout(rounds: rounds).bounds.size)
+        // The layout places everything at whole scene pixels.
+        let size = SheetSize(
+            width: now.width < was.width ? max(minimumSize.width, Int(was.width)) : minimumSize.width,
+            height: now.height < was.height ? max(minimumSize.height, Int(was.height)) : minimumSize.height)
+        guard let size else { preconditionFailure("the rounds of sheet \(id) took \(was.width) x \(was.height) px") }
+        return with(minimumSize: size)
+    }
+
+    /// The sheet with `round` below its other rounds, its marks kept.
+    func appending(_ round: Round) -> BoardSheet { with(rounds: rounds + [round]) }
+
+    /// The sheet with `name` as its name.
+    func renamed(_ name: SheetName) -> BoardSheet { with(name: name) }
+
+    /// Whether `object` is on the sheet.
+    public func has(_ object: BoardObject) -> Bool {
+        switch object {
+        case .picture(let id): rounds.contains { $0.panels.contains { $0.id == id } }
+        case .round(let id): rounds.contains { $0.id == id }
+        }
+    }
+
+    /// The label of `object`, one on the sheet; nil when it has none.
+    public func label(of object: BoardObject) -> BoardLabel? {
+        switch object {
+        case .picture(let id): rounds.lazy.flatMap(\.panels).first { $0.id == id }?.label.flatMap(BoardLabel.init)
+        case .round(let id): rounds.first { $0.id == id }?.label
+        }
+    }
+
+    /// The sheet with `label` as the label of `object`.
+    func labelling(_ object: BoardObject, _ label: BoardLabel?) -> BoardSheet {
+        with(rounds: rounds.map { $0.labelling(object, label) })
+    }
+
+    /// The sheet with `marks` as its marks.
+    func replacingMarks(_ marks: [Mark]) -> BoardSheet { with(marks: marks) }
+}
+
+/// The board as board.json holds it: its sheets in order, under one revision.
+public struct Board: Hashable, Sendable {
+    public let revision: Revision
+    /// Never empty. No two sheets have one id or one name. No two rounds, panels or marks have one id,
+    /// also on different sheets. Each mark on a panel is on a panel of its own sheet.
+    public let sheets: [BoardSheet]
+    /// What people wrote about its pictures. Reading and writing board.json check that each Open comment is on a picture of the
+    /// board; a board on its way to be written can have one whose picture it lacks.
+    public let comments: Comments
+
+    public static let empty = Board.empty(naming: .initial)
+
+    /// A board as `tack new` makes it: one empty sheet, `SheetID.initial`, of the name `name`.
+    static func empty(naming name: SheetName) -> Board {
+        Board(revision: Revision(0), sheets: [BoardSheet(id: .initial, name: name, rounds: [], marks: [])], comments: Comments())
+    }
+
+    init(revision: Revision, sheets: [BoardSheet], comments: Comments) {
+        func areDistinct(_ values: [some Hashable]) -> Bool { Set(values).count == values.count }
+        let rounds = sheets.flatMap(\.rounds)
+        precondition(!sheets.isEmpty, "a board has no sheet")
+        precondition(areDistinct(sheets.map(\.id)), "two sheets of a board have one id")
+        precondition(areDistinct(sheets.map(\.name)), "two sheets of a board have one name")
+        precondition(areDistinct(rounds.map(\.id)), "two rounds of a board have one id")
+        precondition(areDistinct(rounds.flatMap(\.panels).map(\.id)), "two panels of a board have one id")
+        precondition(areDistinct(sheets.flatMap(\.marks).map(\.id)), "two marks of a board have one id")
+        for sheet in sheets where !sheet.marks.isEmpty {
+            let panels = Set(sheet.rounds.flatMap(\.panels).map(\.id))
+            precondition(sheet.marks.allSatisfy { $0.panel.map(panels.contains) ?? true }, "a mark is on a panel its sheet does not have")
+        }
+        self.revision = revision
+        self.sheets = sheets
+        self.comments = comments
+    }
+
+    /// The panels of every sheet, sheet by sheet, each sheet's round by round.
+    public var panels: [Panel] { sheets.flatMap(\.rounds).flatMap(\.panels) }
+
+    /// The round of id `id` and the sheet it is on.
+    func round(_ id: RoundID) -> (sheet: BoardSheet, round: Round)? {
+        for sheet in sheets {
+            if let round = sheet.rounds.first(where: { $0.id == id }) { return (sheet, round) }
+        }
+        return nil
+    }
+
+    /// The sheet `target` means. Fails with sheet-required for `only` on a board with several sheets,
+    /// and with sheet-not-found for a name or an id no sheet has. `path` is the board's path, for errors.
+    public func sheet(_ target: SheetTarget, at path: String) throws(TackError) -> BoardSheet {
+        switch target {
+        case .only:
+            guard sheets.count == 1 else { throw .sheetRequired(board: path, count: sheets.count) }
+            return sheets[0]
+        case .named(let name):
+            guard let sheet = sheets.first(where: { $0.name == name }) else { throw .sheetNameNotFound(name, board: path) }
+            return sheet
+        case .id(let id):
+            guard let sheet = sheets.first(where: { $0.id == id }) else { throw .sheetIDNotFound(id, board: path) }
+            return sheet
+        }
+    }
+
+    /// The sheet an add to `target` puts its round on: one of the board's, as `sheet(_:at:)` finds it, or
+    /// an empty one the board does not have yet. Fails with duplicate-sheet when a sheet of the board
+    /// has the new one's name.
+    func sheet(for target: AddTarget, at path: String) throws(TackError) -> BoardSheet {
+        switch target {
+        case .sheet(let target):
+            return try sheet(target, at: path)
+        case .newSheet(let name):
+            guard !sheets.contains(where: { $0.name == name }) else { throw .duplicateSheet(name, board: path) }
+            return BoardSheet(id: .generate(), name: name, rounds: [], marks: [])
+        }
+    }
+
+    /// The lowest "Sheet N", N from 1 up, that no sheet of the board has.
+    var nextFreeSheetName: SheetName {
+        // Of one name more than the board has sheets, one is free.
+        (1...sheets.count + 1).lazy.map { SheetName("Sheet \($0)")! }.first { name in !sheets.contains { $0.name == name } }!
+    }
+
+    /// How errors name `sheet`, one of the board's. `path` is the board's path.
+    func place(of sheet: BoardSheet, at path: String) -> SheetPlace {
+        SheetPlace(board: path, sheet: sheets.count == 1 ? nil : sheet)
+    }
+
+    /// The board after one transaction that leaves `sheet` in the place of its sheet of that id, or
+    /// after its other sheets when it has none. The marks on the sheet itself keep the room they had, as
+    /// `BoardSheet.minimumSize` says.
+    func putting(_ sheet: BoardSheet) -> Board { putting([sheet]) }
+
+    /// The board after one transaction that leaves each of `changed`, all of different ids, as `putting(_:)` has it for one.
+    func putting(_ changed: [BoardSheet]) -> Board { putting(changed, with: comments) }
+
+    /// The same with `comments` in place of its own.
+    func putting(_ changed: [BoardSheet], with comments: Comments) -> Board {
+        var sheets = sheets
+        for sheet in changed {
+            if let place = sheets.firstIndex(where: { $0.id == sheet.id }) {
+                sheets[place] = sheet.keepingRoom(of: sheets[place])
+            } else {
+                sheets.append(sheet)
+            }
+        }
+        return Board(revision: revision.next, sheets: sheets, comments: comments)
+    }
+
+    /// This board with `comments` in place of its own, at the next revision. The revision must be below `Revision.last`.
+    func putting(_ comments: Comments) -> Board {
+        Board(revision: revision.next, sheets: sheets, comments: comments)
+    }
+
+    /// Every image the board needs, once: those of its pictures in reading order, then those that were sent with a comment, whose
+    /// picture may be gone.
+    var images: [ImageRef] {
+        var seen: Set<ImageRef> = []
+        return (panels.map(\.image) + comments.frozenImages.sorted { $0.path < $1.path }).filter { seen.insert($0).inserted }
     }
 }

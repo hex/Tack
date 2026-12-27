@@ -136,7 +136,7 @@ func writeRefusesASubstitutedTemporaryBoardFile() throws {
     let folder = try TemporaryFolder()
     try writeImage(folder.path("first.png"), width: 5, height: 5, shade: 1)
     let board = try BoardFolder.create(at: folder.url.appending(path: "b.tack"))
-    let (written, _, _) = try board.addRound([ImportRequest(source: folder.url.appending(path: "first.png"), label: "First")], columns: ColumnCount(1)!)
+    let (written, _, _, _) = try board.addRound([ImportRequest(source: folder.url.appending(path: "first.png"), label: "First")], columns: ColumnCount(1)!)
     let before = try fileBytes(board.boardFile)
     try Data().write(to: folder.url.appending(path: "stand-in"))
 

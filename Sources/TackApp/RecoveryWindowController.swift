@@ -206,13 +206,14 @@ private final class RecoveryTile: NSStackView {
 
         actions.orientation = .horizontal
         actions.alignment = .centerY
-        let more = NSPopUpButton(frame: .zero, pullsDown: true)
+        let more = HoverPopUpButton(frame: .zero, pullsDown: true)
         more.isBordered = false
         more.widthAnchor.constraint(equalToConstant: 32).isActive = true
         more.addItem(withTitle: "")
         more.lastItem?.image = PanelArt.symbol("ellipsis")
         more.toolTip = "More choices"
-        more.setAccessibilityLabel("More choices")
+        // Assistive technology is shown a button's cell, not its view.
+        more.cell?.setAccessibilityLabel("More choices")
         for (index, choice) in offered.enumerated() where choice != primary {
             more.addItem(withTitle: choice.title)
             more.lastItem?.tag = index

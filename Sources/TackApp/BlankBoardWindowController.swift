@@ -3,9 +3,10 @@ import TackCore
 import TackViewer
 
 /// The blank board, shown with no board open: a board canvas with the tiles of the app's icon, what to drop and Open
-/// Board… centred on it. It opens at the size and place of a temporary board's window with no frame of its own, under
-/// that window's title, so it reads as the board a drop on it makes. All of it takes drops, and shows a slot for each
-/// image dragged over it. Below the button it says why a pick from it or a drop on it did nothing.
+/// Board… centred on it. It opens in the middle of the screen, under the title of a temporary board's window, so it
+/// reads as the board a drop on it makes, which then fills the screen. All of it takes drops, and shows a slot for each
+/// image dragged over it, and with the keyboard on none of its buttons it takes what is pasted. Below the button it says why
+/// a pick from it, a drop on it or a paste did nothing.
 @MainActor
 final class BlankBoardWindowController: NSObject, NSWindowDelegate {
     let window: NSWindow
@@ -18,7 +19,7 @@ final class BlankBoardWindowController: NSObject, NSWindowDelegate {
         self.id = id
         self.coordinator = coordinator
         window = NSWindow(
-            contentRect: defaultContentRect(),
+            contentRect: defaultContentRect(on: openingScreen()),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         super.init()
@@ -47,17 +48,21 @@ final class BlankBoardWindowController: NSObject, NSWindowDelegate {
         content.layer?.backgroundColor = canvasColor
 
         let open = ActionButton(title: "Open Board…") { [coordinator, id] in coordinator.openBoard(from: id) }
-        open.image = PanelArt.symbol("folder")
-        open.imagePosition = .imageLeading
+        open.lead(with: "folder")
         open.makeCapsule()
         let board = EmptyBoardView(
-            side: 299, gap: 52, headline: "Drop images to start a board", line: "Or drop a Tack board to open it.",
+            side: 299, gap: 52, topGap: 8, headline: "Drop images to start a board", line: "Or drop a Tack board to open it.",
             actions: [open, messages])
         board.frame = content.bounds
         content.addSubview(board)
         content.takeDrops { [coordinator, id] in coordinator.hint(for: $0, over: id) } onDrop: { [coordinator, id] in
             coordinator.dropped($0, on: id)
         } feedback: { [weak board] in board?.show($0, images: $1) }
+        content.emptyBoard = board
+        content.takePastes { [coordinator, id] in coordinator.pastes(on: id) } onPaste: { [coordinator, id] in
+            if let clipping = coordinator.clipping(for: id) { coordinator.pasted(clipping, on: id) }
+        }
+        window.makeFirstResponder(content)
     }
 }
 

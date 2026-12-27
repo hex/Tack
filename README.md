@@ -10,9 +10,9 @@ Tack lays images out on a board for review. Agents build boards with the `tack` 
 Tack.app, a native Mac app, shows them. A board is a folder: `tack add` puts images on it in rounds,
 each image with an optional label, and `tack mark` puts notes, arrows and other marks on them.
 
-Each board opens in its own window, in the background, so the app in front keeps the keyboard. The
+Each board opens in its own window, in the background, and the app in front normally keeps the keyboard. The
 window follows the board folder and shows the newest revision the commands write. `tack export` draws
-the board and its marks to a PNG without the app, so an agent can look at a board it built or marked.
+one sheet and its marks to a PNG without the app, so an agent can look at a board it built or marked.
 
 ```sh
 tack new review.tack
@@ -46,25 +46,22 @@ export PATH="$HOME/.local/bin:$PATH"
 That lasts for the session. To keep it, add the line to `~/.zshrc`. For bash, see
 [Install tack command](docs/REFERENCE.md#install-tack-command).
 
-Once `hex/tap` holds the Homebrew cask, `brew install --cask hex/tap/tack` installs the app and makes
-the link to `tack` itself. Keep that link and skip step 3.
-
 ### Updates
 
 Tack > Check for Updates… looks for a newer version and offers to install it. Before it opens the
 disk image, Tack checks that Tack's developer signed the update, and refuses it if not. The second
-time you open Tack, it asks once whether to check for updates automatically. A Tack you build
-yourself with `scripts/build-app` gets no updates.
+time you open Tack, it asks once whether to check for updates automatically; Tack > Settings… has a
+switch to change that later. A Tack you build yourself with `scripts/build-app` gets no updates.
 
 ## First run
 
-1. Open Tack.app. It shows a blank board. Drop images on it to start a temporary board, or drop a
+1. Open Tack.app. It shows a blank board. Drop images on it, or paste a screenshot, to start a temporary board, or drop a
    Tack board to open it. File > Save… keeps a temporary board.
 2. In a folder with `a.png`, `b.png` and `c.png`, run the three commands above. The board opens
-   fitted to its window. Scroll to pan, pinch or use the mouse wheel to zoom, and use the arrow keys
-   to go from panel to panel. The controls at the bottom step through the panels in order, zoom, fit
-   the board to the window and share it as a PNG.
-3. Put a note on the first panel; its image has to be at least 432 px wide for this one.
+   fitted to its window. Scroll or drag with the middle mouse button to pan. Pinch or use the mouse
+   wheel to zoom. Use the arrow keys to go from panel to panel. The controls at the bottom step through
+   the panels in order, zoom, fit the board to the window, share it as a PNG and open its comments.
+3. Put a note on the first panel. For this note on one line, the image must be at least 432 px wide and 156 px high.
    `tack list review.tack` gives the board's revision, 1 after that add. Send `tack mark` a batch made
    at that revision:
 
@@ -72,28 +69,29 @@ yourself with `scripts/build-app` gets no updates.
    printf '%s\n' '{"revision":1,"ops":[{"op":"create","type":"note","on":{"label":"A Today"},"at":[40,60],"text":"Softer shadow"}]}' | tack mark review.tack -
    ```
 
-   The open window draws the note. When the note's box crosses an edge of the image, `mark` refuses
-   the batch and suggests an `at` that moves the box only as far as needed.
+   The open window draws the note. If the note's box crosses an edge, `mark` refuses the batch. If
+   the box fits elsewhere, `mark` suggests the nearest `at`. Otherwise shorten or resize the note.
 4. Run `tack export review.tack --width 2000 review.png` for a PNG of the board and its marks,
    2000 px wide.
 
 ## What you get
 
-- The `tack` command, with `new`, `add`, `list`, `mark`, `open` and `export`. `tack --help` lists
-  them, and `tack mark --help` prints a batch you can paste.
-- A folder per board, holding `board.json`, the images, named by the SHA-256 of their bytes, and their
-  thumbnails. Tack only adds images and never changes one.
-- Writes that are safe to run at the same time and to interrupt. Parallel adds each land as their
-  own round, and a `tack` killed during a write leaves the whole old board or the whole new one.
-- Seven types of mark, `note`, `circle`, `rect`, `line`, `dashed`, `arrow` and `pen`, on one
-  panel or across the board.
-- A window per board, drawn with Metal at the display's pixel density. Each image keeps its colour
-  profile, converted to sRGB, and the window uses no GPU time at rest.
-- Zoom up to 3200%, with images drawn pixel for pixel at whole zooms such as 100% and 200%.
-- Temporary boards for the images you drop on the app. Closing the window or quitting asks whether
-  to save one, and File > Recover Temporary Boards… lists the ones a crash left.
-- A card that says what the window cannot show: the first three problems, one per line as
-  `error-code: message`, and a count of the rest. Its Copy button copies every one.
+- Ten [commands](docs/REFERENCE.md#commands) for agents and scripts, each with `--help`.
+- Named [sheets](docs/REFERENCE.md#sheets) on one board, as [tabs](docs/REFERENCE.md#tabs) or
+  [all at once](docs/REFERENCE.md#all-sheets).
+- [Arrows, lines, boxes, circles, pen strokes](docs/REFERENCE.md#drawing-by-hand) and [notes](docs/REFERENCE.md#notes), drawn in the
+  window or with [`tack mark`](docs/REFERENCE.md#mark).
+- [Comments](docs/REFERENCE.md#comments-on-pictures) on a picture or on [one pixel](docs/REFERENCE.md#pins) of it, which an
+  agent collects with [`tack wait`](docs/REFERENCE.md#wait).
+- Pictures you can [move](docs/REFERENCE.md#moving-pictures-and-rounds), [place anywhere](docs/REFERENCE.md#placing-a-picture),
+  [crop](docs/REFERENCE.md#cropping-a-picture), [turn, mirror](docs/REFERENCE.md#turning-and-mirroring-a-picture) and
+  [scale](docs/REFERENCE.md#scaling-a-picture), in the window or with [`tack edit`](docs/REFERENCE.md#edit). The image files stay as they are.
+- Images and screenshots you [drop or paste](docs/REFERENCE.md#the-app) on a board. On the blank board they start a
+  [temporary one](docs/REFERENCE.md#saving-closing-and-quitting).
+- [Undo](docs/REFERENCE.md#labels-and-undo) for your changes to pictures, marks and labels. What an agent added since stays.
+- A [PNG](docs/REFERENCE.md#export) of a sheet, or of just [the pictures you select](docs/REFERENCE.md#exporting-the-selection).
+- [Writes](docs/REFERENCE.md#board-folder) that are safe to run at the same time and to interrupt, so agents can share a board.
+- A [window](docs/REFERENCE.md#the-app) drawn with Metal that zooms to 3200% and uses no GPU time at rest.
 
 ## Reference
 
@@ -101,8 +99,9 @@ yourself with `scripts/build-app` gets no updates.
 
 - [Install tack command](docs/REFERENCE.md#install-tack-command), and how to remove the link
 - The [commands](docs/REFERENCE.md#commands) [`new`](docs/REFERENCE.md#new),
-  [`add`](docs/REFERENCE.md#add), [`list`](docs/REFERENCE.md#list), [`mark`](docs/REFERENCE.md#mark),
-  [`open`](docs/REFERENCE.md#open) and [`export`](docs/REFERENCE.md#export), and their
+  [`add`](docs/REFERENCE.md#add), [`list`](docs/REFERENCE.md#list), [`comments`](docs/REFERENCE.md#comments),
+  [`mark`](docs/REFERENCE.md#mark), [`edit`](docs/REFERENCE.md#edit), [`wait`](docs/REFERENCE.md#wait),
+  [`done`](docs/REFERENCE.md#done), [`open`](docs/REFERENCE.md#open) and [`export`](docs/REFERENCE.md#export), and their
   [errors](docs/REFERENCE.md#errors)
 - [The app](docs/REFERENCE.md#the-app), [keys and gestures](docs/REFERENCE.md#keys-and-gestures),
   [saving, closing and quitting](docs/REFERENCE.md#saving-closing-and-quitting) and

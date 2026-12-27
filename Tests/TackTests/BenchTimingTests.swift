@@ -808,7 +808,6 @@ func policyAndCoverageOffBoard() throws {
 func policyAndCoverageFailureBesideMissing() throws {
     let folder = try TemporaryFolder()
     let whole = region(0, 0, 240, scale: 2)
-    let board = "marks: board (0, 0)-(240, 240) at revision 2 in a view 484 x 484 device pixels"
     let frames = [
         markedFrame(0, presentedAt: 0, regions: [whole]), markedFrame(1, presentedAt: 8, regions: [whole]),
         markedFrame(2, presentedAt: 17, regions: [whole], moving: false),

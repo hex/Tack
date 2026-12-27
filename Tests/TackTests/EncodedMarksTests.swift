@@ -210,11 +210,11 @@ func firstEncodedCameraMatchesCertificate() {
     #expect(fault(at: queued, isFirst: false) == nil)
 
     // The frame after a jump draws the jump's camera: b's and c's, on a board of one 100 x 60 panel.
-    let layout = BoardLayout(board: Board.empty.appending(
+    let layout = BoardLayout(rounds: [
         Round(id: .generate(), columns: ColumnCount(1)!, panels: [Panel(
             id: .generate(), label: "L",
             image: ImageRef(digest: ImageDigest(rawValue: String(repeating: "b", count: 64))!, fileExtension: "png")!,
-            size: PixelSize(width: 100, height: 60)!)])!))
+            size: PixelSize(width: 100, height: 60)!)])!])
     let jumps = [BenchJump.coldPan(bounds: layout.bounds), BenchJump.farRow(lastImage: layout.placements[0].imageFrame, viewport: view)]
     for jump in jumps {
         var camera = ViewCamera(.fitting(layout.bounds, in: view))

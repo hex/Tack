@@ -10,7 +10,7 @@ private func markedSquare() throws -> BoardSnapshot {
     #expect(try tack("add", "t.tack", "square.png", in: folder).status == 0)
     try mark("t.tack", revision: 1, [line(markM, on: "board", from: [10, 10], to: [20, 20])], in: folder)
     let snapshot = try readSnapshot(folder.path("t.tack"))
-    let bounds = BoardLayout(board: snapshot.board).bounds
+    let bounds = BoardLayout(rounds: snapshot.board.rounds).bounds
     try #require(bounds.minX == 0 && bounds.minY == 0 && bounds.maxX >= 1000 && bounds.maxY >= 1000)
     return snapshot
 }
@@ -195,7 +195,7 @@ func targetTilesUploadAheadOfTheRest() throws {
     var overlay = TestOverlay()
     _ = overlay.accept(snapshot, fit: true)
     let generation = try #require(overlay.pending).number
-    let bounds = BoardLayout(board: snapshot.board).bounds
+    let bounds = BoardLayout(rounds: snapshot.board.rounds).bounds
     func needed(by camera: Camera) -> [MarkTileKey] {
         let scale = MarkScale(covering: camera.scale)
         return MarkCell.needed(for: bounds, camera: camera, viewport: largeView, at: scale)

@@ -57,10 +57,7 @@ class MessageView: NSStackView {
         }
         buttons.isHidden = buttons.arrangedSubviews.isEmpty
         isHidden = false
-        // An announcement is the app's, whichever element has the focus.
-        NSAccessibility.post(
-            element: NSApp as Any, notification: .announcementRequested,
-            userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        announce(message)
     }
 
     /// Says nothing from now on.
@@ -137,7 +134,7 @@ final class MessageCapsule: MessageView {
 
 /// A button that runs `onPress` each time it is pressed.
 @MainActor
-final class ActionButton: NSButton {
+class ActionButton: HoverButton {
     private let onPress: () -> Void
 
     init(title: String, onPress: @escaping () -> Void) {
@@ -149,16 +146,27 @@ final class ActionButton: NSButton {
         action = #selector(press(_:))
     }
 
-    /// A button that shows `symbol` alone; `name` is its help and what assistive technology calls it.
-    convenience init(symbol: String, named name: String, onPress: @escaping () -> Void) {
+    /// A button of `size` that shows `symbol` alone; `name` is its help and what assistive technology calls it.
+    convenience init(
+        symbol: String, named name: String, size: NSSize = NSSize(width: 28, height: 28), onPress: @escaping () -> Void
+    ) {
         self.init(title: "", onPress: onPress)
         image = PanelArt.symbol(symbol)
         imagePosition = .imageOnly
         isBordered = false
         toolTip = name
-        setAccessibilityLabel(name)
-        widthAnchor.constraint(equalToConstant: 28).isActive = true
-        heightAnchor.constraint(equalToConstant: 28).isActive = true
+        // Assistive technology is shown a button's cell, not its view.
+        cell?.setAccessibilityLabel(name)
+        widthAnchor.constraint(equalToConstant: size.width).isActive = true
+        heightAnchor.constraint(equalToConstant: size.height).isActive = true
+    }
+
+    /// Shows `symbol` before its title, which stays what assistive technology calls it.
+    func lead(with symbol: String) {
+        image = PanelArt.symbol(symbol)
+        imagePosition = .imageLeading
+        // Or else it is called by the symbol's own description.
+        cell?.setAccessibilityLabel(title)
     }
 
     /// Gives it the size and shape of a button on glass or on the canvas.

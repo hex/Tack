@@ -40,7 +40,8 @@ struct CheckedSource {
     }
 }
 
-/// An image copied into images/ under a temporary name, checked and hashed, not yet published.
+/// An image copied into images/ under a temporary name, checked and hashed. Published, it has its
+/// digest's name, unless images/ held that image already: then the copy stays at its temporary name.
 struct StagedImage {
     /// The copy's name in images/.
     let temporary: String
@@ -49,6 +50,9 @@ struct StagedImage {
     let ref: ImageRef
     let size: PixelSize
     let label: String?
+
+    /// The name in images/ of the image the copy is of.
+    var name: String { "\(ref.digest).\(ref.fileExtension)" }
 }
 
 /// The images a draft's first drop stored, each by its name in images/ with the identity of the copy
@@ -89,57 +93,90 @@ enum ImageImport {
 
     /// Moves each staged copy to <digest>.<extension> in the images folder `images` is open on, whose
     /// path is `folder`. A stored image is never replaced: when an entry is already at that name, the
-    /// copy is dropped if the entry is that image, as `checkStored` checks, and the publish fails
-    /// otherwise. A copy no longer at its name fails the publish. On failure, removes
+    /// copy stays at its temporary name if the entry is that image, as `checkStored` checks, and the
+    /// publish fails otherwise. A copy no longer at its name fails the publish. On failure, removes
     /// the copies not yet stored. A copy is removed only while it is still at its name. Each copy this
     /// publish renames to its digest's name is recorded in `stored`, when given, as it lands, so the
     /// record survives a failure later in the publish or after it.
+    ///
+    /// The entry an image was found at can be another add's, which takes it back when the board refuses
+    /// that add. So `restore` publishes the copies left again, under the board's writer lock, and the
+    /// caller discards those still left after it.
     static func publish(
         _ staged: [StagedImage], in images: Int32, at folder: URL, recording stored: PublishedImages? = nil
     ) throws(TackError) {
-        for (index, image) in staged.enumerated() {
-            let name = "\(image.ref.digest).\(image.ref.fileExtension)"
-            // A file put at the copy's name in its place is not the one checked and hashed, and is not
-            // stored under the copy's digest; it is reported as ENOENT. The check narrows the time in
-            // which such a change goes unseen; it does not close it.
-            let failure: Int32
-            switch checkEntry(image.temporary, in: images, against: image.id) {
-            case .made:
-                if renameatx_np(images, image.temporary, images, name, UInt32(RENAME_EXCL)) == 0 {
-                    stored?.record(name, id: image.id)
-                    continue
+        do throws(TackError) {
+            for image in staged {
+                let path = folder.appending(path: image.name).filePath
+                // The entry can go, or be stored again, between the rename that finds it and the end of
+                // its check: the copy then takes the name, or the entry there now is checked.
+                while try !store(image, in: images, path: path, recording: stored) {
+                    if try checkStored(image.name, in: images, digest: image.ref.digest, path: path) { break }
                 }
-                failure = errno
-            case .replaced:
-                failure = ENOENT
-            case .lookupFailed(let lookup):
-                failure = lookup
             }
-            let path = folder.appending(path: name).filePath
-            if failure == EEXIST {
-                do throws(TackError) {
-                    try checkStored(name, in: images, digest: image.ref.digest, path: path)
-                } catch {
-                    for image in staged[index...] { discard(image, in: images) }
-                    throw error
-                }
-                discard(image, in: images)
-                continue
-            }
-            for image in staged[index...] { discard(image, in: images) }
-            throw .io(operation: "store", path: path, errno: failure)
+        } catch {
+            discard(staged, in: images)
+            throw error
         }
+    }
+
+    /// Moves each of `staged` that `publish` left at its temporary name to its digest's name when the
+    /// entry it found there is gone. A copy no longer at its temporary name must be the entry at its
+    /// digest's name, or another file of the same image must be, as `checkStored` checks: fails with io
+    /// naming that entry otherwise, with ENOENT when nothing has the name. The caller holds the board's
+    /// writer lock, under which alone an add takes an image back, so each image of `staged` then stays
+    /// stored until the lock is let go.
+    static func restore(
+        _ staged: [StagedImage], in images: Int32, at folder: URL, recording stored: PublishedImages?
+    ) throws(TackError) {
+        for image in staged {
+            let path = folder.appending(path: image.name).filePath
+            if checkEntry(image.temporary, in: images, against: image.id) == .made {
+                _ = try store(image, in: images, path: path, recording: stored)
+            } else if checkEntry(image.name, in: images, against: image.id) != .made {
+                guard try checkStored(image.name, in: images, digest: image.ref.digest, path: path) else {
+                    throw .io(operation: "store", path: path, errno: ENOENT)
+                }
+            }
+        }
+    }
+
+    /// Moves `image`'s copy to its digest's name, whose path is `path`, and records it in `stored`, when
+    /// given. False when an entry has that name already: the copy stays where it is.
+    private static func store(
+        _ image: StagedImage, in images: Int32, path: String, recording stored: PublishedImages?
+    ) throws(TackError) -> Bool {
+        // A file put at the copy's name in its place is not the one checked and hashed, and is not
+        // stored under the copy's digest; it is reported as ENOENT. The check narrows the time in
+        // which such a change goes unseen; it does not close it.
+        switch checkEntry(image.temporary, in: images, against: image.id) {
+        case .made: break
+        case .replaced: throw .io(operation: "store", path: path, errno: ENOENT)
+        case .lookupFailed(let failure): throw .io(operation: "store", path: path, errno: failure)
+        }
+        guard renameatx_np(images, image.temporary, images, image.name, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { return false }
+            throw .io(operation: "store", path: path, errno: errno)
+        }
+        stored?.record(image.name, id: image.id)
+        return true
     }
 
     /// Checks that the entry at `name` in the images folder `images` is open on is the image of
     /// `digest`: opened there without following a link or waiting on a pipe, a readable regular file
-    /// whose bytes have that digest, and still the entry at `name` once they are read. Fails with io
-    /// naming `path`, the entry's path: with the error of the open, or of the read, or of the last
-    /// lookup, and with EEXIST when the entry is something else. A change made to the file after it
+    /// whose bytes have that digest, and still the entry at `name` once they are read. False when the
+    /// entry went, or another took its name, before that: what has the name now is not checked. Fails
+    /// with io naming `path`, the entry's path: with the error of the open, or of the read, or of the
+    /// last lookup, and with EEXIST when the entry is something else. A change made to the file after it
     /// is read goes unseen.
-    private static func checkStored(_ name: String, in images: Int32, digest: ImageDigest, path: String) throws(TackError) {
+    private static func checkStored(
+        _ name: String, in images: Int32, digest: ImageDigest, path: String
+    ) throws(TackError) -> Bool {
         let file = openat(images, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard file >= 0 else { throw .io(operation: "store", path: path, errno: errno) }
+        guard file >= 0 else {
+            if errno == ENOENT { return false }
+            throw .io(operation: "store", path: path, errno: errno)
+        }
         defer { close(file) }
         var info = stat()
         guard fstat(file, &info) == 0 else { throw .io(operation: "store", path: path, errno: errno) }
@@ -147,9 +184,27 @@ enum ImageImport {
             throw .io(operation: "store", path: path, errno: EEXIST)
         }
         switch checkEntry(name, in: images, against: FileID(info)) {
-        case .made: return
-        case .replaced: throw .io(operation: "store", path: path, errno: EEXIST)
+        case .made: return true
+        case .replaced, .lookupFailed(errno: ENOENT): return false
         case .lookupFailed(let failure): throw .io(operation: "store", path: path, errno: failure)
+        }
+    }
+
+    /// Checks that the image `image` is stored in the images folder `images` is open on, whose path is `folder`, as
+    /// `checkStored` checks: fails with image-altered when the entry at its name is gone or is something else.
+    static func check(_ image: ImageRef, in images: Int32, at folder: URL) throws(TackError) {
+        let name = "\(image.digest).\(image.fileExtension)", path = folder.appending(path: name).filePath
+        do throws(TackError) {
+            // An entry replaced while it is read is read again.
+            while try !checkStored(name, in: images, digest: image.digest, path: path) {
+                var info = stat()
+                guard fstatat(images, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw .imageAltered(path: path) }
+            }
+        } catch {
+            // Another file, or a link or a folder, is at the name.
+            if case .io(_, _, errno: EEXIST) = error { throw .imageAltered(path: path) }
+            if case .io(_, _, errno: ELOOP) = error { throw .imageAltered(path: path) }
+            throw error
         }
     }
 

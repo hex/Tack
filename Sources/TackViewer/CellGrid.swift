@@ -11,7 +11,7 @@ public enum PanelStep: Sendable {
 
 /// The cells of a board that hold a panel, round by round and row by row, for the arrow-key flip and the steps in
 /// board order.
-/// A cell's frame starts at its label band's top-left corner and is one cell pitch less the gap in
+/// A cell's frame starts at the reserved slot's top-left corner and is one cell pitch less the gap in
 /// size, all read from `BoardLayout`.
 public struct CellGrid: Sendable {
     public struct Cell: Hashable, Sendable {
@@ -21,11 +21,35 @@ public struct CellGrid: Sendable {
     }
 
     /// Cell frames by round, then row, then column. Every row holds at least one cell.
-    private let frames: [[[SceneRect]]]
+    let frames: [[[SceneRect]]]
     /// The label band and image of each panel, in board order.
     private let panels: [SceneRect]
 
+    /// Only a sheet with placed pictures needs to account for cover and distance between images.
+    struct PlacedPictures: Sendable {
+        let ids: [PanelID]
+        let positions: [PanelID: Int]
+        let exposure: [PanelID: ExposedRegion.Picture]
+        let steps: PictureStep
+
+        init(_ layout: BoardLayout) {
+            ids = layout.placements.map(\.panel.id)
+            positions = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+            exposure = layout.exposure
+            // The layout has checked the edges of every band and image.
+            let pictures = layout.placements.map { place in
+                try! PictureFrame(id: place.panel.id, x: Int(place.labelFrame.minX), y: Int(place.labelFrame.minY),
+                                  width: Int(place.imageFrame.size.width), height: Int(place.imageFrame.size.height),
+                                  band: Int(place.labelFrame.size.height), placed: place.panel.position != nil)
+            }
+            steps = PictureStep(pictures, exposure: exposure)
+        }
+    }
+
+    let placed: PlacedPictures?
+
     public init(layout: BoardLayout) {
+        placed = layout.placements.contains { $0.panel.position != nil } ? PlacedPictures(layout) : nil
         var frames = layout.rounds.map { _ in [[SceneRect]]() }
         var panels: [SceneRect] = []
         var roundIndex: [RoundID: Int] = [:]
@@ -35,21 +59,14 @@ public struct CellGrid: Sendable {
         for placement in layout.placements {
             // BoardLayout lists a RoundLayout for every round its placements name.
             let round = roundIndex[placement.roundID]!
-            let pitch = layout.rounds[round].cellPitch
-            let gap = Double(BoardLayout.gap)
-            let frame = SceneRect(
-                x: placement.labelFrame.minX, y: placement.labelFrame.minY,
-                width: pitch.width - gap, height: pitch.height - gap)
             if placement.row == frames[round].count {
                 frames[round].append([])
             }
             precondition(
                 placement.row == frames[round].count - 1 && placement.column == frames[round][placement.row].count,
                 "BoardLayout lists each round's panels row by row, left to right")
-            frames[round][placement.row].append(frame)
-            panels.append(SceneRect(
-                x: frame.minX, y: frame.minY, width: placement.imageFrame.size.width,
-                height: placement.imageFrame.maxY - frame.minY))
+            frames[round][placement.row].append(placement.slot)
+            panels.append(placement.frame)
         }
         self.frames = frames
         self.panels = panels
@@ -104,15 +121,30 @@ public struct CellGrid: Sendable {
         panels.indices.min { panels[$0].squaredDistance(to: point) < panels[$1].squaredDistance(to: point) }
     }
 
+    /// The panel reached in reading order, even when it shares its frame with another picture.
+    public func position(nearest centre: ScenePoint, landed: PanelID?) -> Int? {
+        if let landed, let index = placed?.positions[landed], panels[index].squaredDistance(to: centre) < 1 { return index }
+        return position(nearest: centre)
+    }
+
+    /// The step's destination and displacement. Grid steps need only the displacement.
+    public func stepLanding(_ step: PanelStep, from centre: ScenePoint, landed: PanelID?) -> (id: PanelID?, distance: SceneVector)? {
+        guard let position = position(nearest: centre, landed: landed) else { return nil }
+        let landing = step == .next ? position + 1 : position - 1
+        guard panels.indices.contains(landing) else { return nil }
+        return (placed?.ids[landing], stepDistance(from: position, to: landing, at: centre))
+    }
+
     /// How far `step` moves across the board in a view centred on `centre`. The panel before or after the one
     /// nearest the centre, in board order, comes to the centre with the same spot of it there. A spot past the panel,
     /// its label band included, gives the panel's nearest edge, so that the panel shows and the next step goes on
     /// from it. With the centre on no panel, the middle of the panel it lands on comes to the centre. Nil past the
     /// first and the last panel and on an empty board.
     func stepDistance(_ step: PanelStep, from centre: ScenePoint) -> SceneVector? {
-        guard let position = position(nearest: centre) else { return nil }
-        let landing = step == .next ? position + 1 : position - 1
-        guard panels.indices.contains(landing) else { return nil }
+        stepLanding(step, from: centre, landed: nil)?.distance
+    }
+
+    private func stepDistance(from position: Int, to landing: Int, at centre: ScenePoint) -> SceneVector {
         let (from, to) = (panels[position], panels[landing])
         // One image pixel of room: the edge an earlier step came to is not exact at every zoom.
         guard from.squaredDistance(to: centre) < 1 else {
@@ -127,13 +159,33 @@ public struct CellGrid: Sendable {
         Cell(round: round, row: row, column: min(column, frames[round][row].count - 1))
     }
 
-    /// How far a flip toward `direction` moves across the board: from the origin of the cell nearest
-    /// `point` to the origin of its neighbour. Nil at the board's edge or on an empty board.
+    /// Whether a rectangle reaches an exposed part of this picture or its band.
+    func touches(_ place: BoardLayout.Placement, in rectangle: SceneRect) -> Bool {
+        guard overlaps(place.frame, rectangle) else { return false }
+        guard let visible = placed?.exposure[place.panel.id] else { return true }
+        return visible.image.intersects(rectangle) || visible.band.intersects(rectangle)
+    }
+
+    /// How far a flip moves to the next exposed picture. On a grid this is the distance between
+    /// the origins of the nearest cell and its neighbour. Nil at the board's edge or on an empty board.
     public func flipDistance(from point: ScenePoint, toward direction: FlipDirection) -> SceneVector? {
+        flipLanding(from: point, toward: direction, landed: nil)?.distance
+    }
+
+    /// An arrow goes by exposed images on a sheet with placed pictures, and by cells on a grid.
+    public func flipLanding(
+        from point: ScenePoint, toward direction: FlipDirection, landed: PanelID?
+    ) -> (id: PanelID?, distance: SceneVector)? {
+        if let placed {
+            guard let start = position(nearest: point, landed: landed),
+                  let id = placed.steps.neighbour(of: placed.ids[start], toward: direction),
+                  let end = placed.positions[id] else { return nil }
+            return (id, stepDistance(from: start, to: end, at: point))
+        }
         guard let current = cell(nearest: point), let target = neighbour(of: current, toward: direction) else { return nil }
         let from = frame(of: current).origin
         let to = frame(of: target).origin
-        return SceneVector(dx: to.x - from.x, dy: to.y - from.y)
+        return (nil, SceneVector(dx: to.x - from.x, dy: to.y - from.y))
     }
 }
 
@@ -147,9 +199,8 @@ extension SceneRect {
 }
 
 extension Camera {
-    /// The camera after an arrow-key flip: it moves by the distance between the cell under the view's
-    /// centre and its neighbour, so the same spot of the neighbour lands where this spot was. Nil at
-    /// the board's edge.
+    /// The camera after an arrow-key flip to the next exposed picture, or to the neighbouring cell
+    /// on a grid. The same spot lands under the centre where possible. Nil at the board's edge.
     public func flipped(_ direction: FlipDirection, cells: CellGrid, in viewport: Viewport) -> Camera? {
         cells.flipDistance(from: scenePoint(at: viewport.center, in: viewport), toward: direction).map(moved(by:))
     }

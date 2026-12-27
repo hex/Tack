@@ -1,6 +1,6 @@
 import TackCore
 
-/// What a texture above thumbnail resolution costs: its bytes on the GPU with every mipmap, and the
+/// What a texture in the detail pool costs: its bytes on the GPU with every mipmap, and the
 /// bytes of its decoded pixels while they wait to be copied there.
 public struct DetailBytes: Hashable, Sendable {
     public let texture: Int
@@ -12,22 +12,35 @@ public struct DetailBytes: Hashable, Sendable {
     }
 }
 
-/// A panel's image, `size` pixels, needed at `level`, which is above its thumbnail.
+/// A level of a picture. The size verifies the original, and the crop determines the texture size.
 public struct DetailNeed: Sendable {
     public let image: ImageRef
     public let size: PixelSize
     public let level: ImageLevel
+    public let crop: PictureTransform.Crop?
+
+    var nativeSize: PixelSize {
+        crop.map { PixelSize(width: $0.width, height: $0.height)! } ?? size
+    }
 
     public init(image: ImageRef, size: PixelSize, level: ImageLevel) {
-        precondition(level > .thumbnail, "the window's ledger holds the thumbnail")
+        self.init(image: image, size: size, level: level, crop: nil)
+    }
+
+    public init(image: ImageRef, size: PixelSize, level: ImageLevel, crop: PictureTransform.Crop?) {
+        precondition(level > .thumbnail || crop != nil, "the window's ledger holds the full-image thumbnail")
         self.image = image
+        if let crop {
+            precondition(crop.x >= 0 && crop.y >= 0 && crop.width > 0 && crop.height > 0
+                         && crop.width <= size.width - crop.x && crop.height <= size.height - crop.y)
+        }
         self.size = size
         self.level = level
+        self.crop = crop
     }
 }
 
-/// The textures above thumbnail resolution, for every window: each panel whose size on screen needs
-/// more than its thumbnail holds one level of its image, 512, 1024 or full, within one cap on bytes.
+/// One cap on texture bytes for every window. A crop needs isolated pixels even at thumbnail resolution.
 public struct DetailPool<Source: Hashable, Pixels, Texture> {
     public struct Owner: Hashable, Sendable {
         fileprivate let number: Int
@@ -37,11 +50,17 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
         public let owner: Owner
         public let image: ImageRef
         public let level: ImageLevel
+        public let crop: PictureTransform.Crop?
 
         public init(owner: Owner, image: ImageRef, level: ImageLevel) {
+            self.init(owner: owner, image: image, level: level, crop: nil)
+        }
+
+        public init(owner: Owner, image: ImageRef, level: ImageLevel, crop: PictureTransform.Crop?) {
             self.owner = owner
             self.image = image
             self.level = level
+            self.crop = crop
         }
     }
 
@@ -110,6 +129,7 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
     private struct OwnedImage: Hashable {
         let owner: Owner
         let image: ImageRef
+        let crop: PictureTransform.Crop?
     }
 
     /// The highest level of an owner's image held as a texture.
@@ -182,7 +202,7 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
         }
         var uncovered: [Need] = []
         for need in needs {
-            let keys = keys(owner: owner, image: need.image)
+            let keys = keys(owner: owner, image: need.image, crop: need.crop)
             for key in keys {
                 entries[key]?.wanted = true
                 entries[key]?.lastNeeded = self.needs
@@ -214,10 +234,12 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
         // Over a cap lowered while they were needed.
         releaseUnneeded(toFit: 0)
         placing: for need in uncovered {
-            let floor = keys(owner: owner, image: need.image).map(\.level).max() ?? .thumbnail
-            for level in ImageLevel.allCases.reversed() where level <= need.level && level > floor {
-                let key = Key(owner: owner, image: need.image, level: level)
-                let entry = Entry(state: .requested, bytes: bytes(level.size(ofImage: need.size)), lastNeeded: self.needs)
+            let held = keys(owner: owner, image: need.image, crop: need.crop).map(\.level).max()
+            for level in ImageLevel.allCases.reversed() where level <= need.level {
+                if let held, level <= held { break }
+                if level == .thumbnail && need.crop == nil { break }
+                let key = Key(owner: owner, image: need.image, level: level, crop: need.crop)
+                let entry = Entry(state: .requested, bytes: bytes(level.size(ofImage: need.nativeSize)), lastNeeded: self.needs)
                 switch makeRoom(for: entry.charge) {
                 case .now:
                     set(key, entry)
@@ -376,7 +398,7 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
             preconditionFailure("\(key) was uploaded without staged pixels")
         }
         setState(key, .ready(texture, stagingUntil: frame))
-        for lower in keys(owner: key.owner, image: key.image) where lower.level < key.level {
+        for lower in keys(owner: key.owner, image: key.image, crop: key.crop) where lower.level < key.level {
             if case .ready = entries[lower]?.state {
                 release(lower)
             }
@@ -467,7 +489,11 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
 
     /// The highest level of `image` that `owner` holds as a texture.
     public func best(owner: Owner, image: ImageRef) -> (level: ImageLevel, texture: Texture)? {
-        highest[OwnedImage(owner: owner, image: image)].map { ($0.level, $0.texture) }
+        best(owner: owner, image: image, crop: nil)
+    }
+
+    public func best(owner: Owner, image: ImageRef, crop: PictureTransform.Crop?) -> (level: ImageLevel, texture: Texture)? {
+        highest[OwnedImage(owner: owner, image: image, crop: crop)].map { ($0.level, $0.texture) }
     }
 
     /// The bytes of released textures, which come back as frames complete.
@@ -482,7 +508,7 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
 
     /// Whether `key`'s owner holds a level of its image above it, staged or uploaded.
     private func holdsHigherLevel(than key: Key) -> Bool {
-        keys(owner: key.owner, image: key.image).contains { other in
+        keys(owner: key.owner, image: key.image, crop: key.crop).contains { other in
             guard other.level > key.level, let state = entries[other]?.state else { return false }
             return switch state {
             case .staged, .ready: true
@@ -492,8 +518,11 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
     }
 
     /// The levels of `image` that `owner` holds or has asked for.
-    private func keys(owner: Owner, image: ImageRef) -> [Key] {
-        entries.keys.filter { $0.owner == owner && $0.image == image }
+    private func keys(owner: Owner, image: ImageRef, crop: PictureTransform.Crop?) -> [Key] {
+        ImageLevel.allCases.compactMap { level in
+            let key = Key(owner: owner, image: image, level: level, crop: crop)
+            return entries[key] == nil ? nil : key
+        }
     }
 
     /// Replaces `key`'s entry, keeping `charged` the sum of every entry's charge and the releases', and
@@ -504,10 +533,10 @@ public struct DetailPool<Source: Hashable, Pixels, Texture> {
             failed.removeAll { $0 == key }
         }
         entries[key] = entry
-        let owned = OwnedImage(owner: key.owner, image: key.image)
+        let owned = OwnedImage(owner: key.owner, image: key.image, crop: key.crop)
         highest[owned] = nil
-        for level in ImageLevel.allCases.reversed() where level > .thumbnail {
-            if case .ready(let texture, _) = entries[Key(owner: key.owner, image: key.image, level: level)]?.state {
+        for level in ImageLevel.allCases.reversed() {
+            if case .ready(let texture, _) = entries[Key(owner: key.owner, image: key.image, level: level, crop: key.crop)]?.state {
                 highest[owned] = Highest(level: level, texture: texture)
                 break
             }

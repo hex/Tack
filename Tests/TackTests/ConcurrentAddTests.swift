@@ -130,7 +130,7 @@ func simultaneousThumbnailWritersAllSucceed() throws {
 private let addsPerBatch = 6
 
 /// Holds a board's write lock on its own thread until `release` is signalled.
-private final class LockHolder: Sendable {
+final class LockHolder: Sendable {
     let acquired = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
     let finished = DispatchSemaphore(value: 0)
@@ -153,7 +153,7 @@ private final class LockHolder: Sendable {
 
 /// Waits until `images` holds `count` files. An add stores its images before it takes the lock,
 /// so after this every add has reached the lock or passed it.
-private func waitForStoredImages(_ count: Int, in images: String) throws {
+func waitForStoredImages(_ count: Int, in images: String) throws {
     let deadline = ContinuousClock.now + .seconds(60)
     while case let stored = try listing(images).count, stored < count {
         try #require(ContinuousClock.now < deadline, "adds stored \(stored) of \(count) images")

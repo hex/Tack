@@ -16,8 +16,7 @@ final class ProblemCard: NSView {
         // Selected, the lines keep their styles.
         lines.allowsEditingTextAttributes = true
         let copyButton = ActionButton(title: "Copy", onPress: copy)
-        copyButton.image = PanelArt.symbol("doc.on.doc")
-        copyButton.imagePosition = .imageLeading
+        copyButton.lead(with: "doc.on.doc")
         copyButton.makeCapsule()
         let header = NSStackView(views: [symbol, title])
         header.spacing = 9

@@ -10,8 +10,8 @@ import Testing
 /// lasts 0.12 s and eases out: at a fraction x of its time it has covered 1 - (1 - x)^3 of its way on
 /// the scale's logarithm.
 private let viewport = Viewport(size: ViewSize(width: 1200, height: 800), backingScale: 2)
-private let layout = BoardLayout(board: Board.empty.appending(
-    Round(id: .generate(), columns: ColumnCount(3)!, panels: (0..<3).map { _ in tallPanel() })!))
+private let layout = BoardLayout(rounds: [
+    Round(id: .generate(), columns: ColumnCount(3)!, panels: (0..<3).map { _ in tallPanel() })!])
 private let cells = CellGrid(layout: layout)
 private let fitScale = 1520.0 / 2131.0
 
@@ -150,6 +150,37 @@ func pinchDuringActualSizeGlide() {
     expectClose(camera.draw(frame: 120), scale: expected.scale, offset: expected.offset)
 }
 
+private func expectReducedMotion(_ input: ViewCamera.Input, to end: Camera) {
+    var camera = ViewCamera(Camera(scale: 0.5, offset: DevicePoint(x: 100, y: 40)))
+    camera.receive(input)
+    let firstTime = time(ofFrame: 0)
+    let first = camera.frame(at: firstTime, in: viewport, bounds: layout.bounds, cells: cells, reduceMotion: true)
+    #expect(first == end)
+    #expect(!camera.isGliding(at: firstTime))
+    #expect(camera.glideTarget == nil)
+    // Switching Reduce Motion off next frame cannot bring the glide back.
+    #expect(camera.draw(frame: 1) == end)
+}
+
+@Test("With Reduce Motion, Actual Size shows 100% in the first frame and keeps the centre still")
+func actualSizeWithReducedMotion() {
+    // At half scale the centre (1200, 800) shows scene point (2200, 1520).
+    expectReducedMotion(.actualSize, to: Camera(scale: 1, offset: DevicePoint(x: -1000, y: -720)))
+}
+
+@Test("With Reduce Motion, Zoom to Fit centres the whole board in the first frame")
+func zoomToFitWithReducedMotion() {
+    // The top margin is 40 device pixels. The board's middle at x = 1463 goes to x = 1200.
+    expectReducedMotion(.zoomToFit, to: Camera(scale: fitScale, offset: DevicePoint(x: 1200 - 1463 * fitScale, y: 40)))
+}
+
+@Test("With Reduce Motion, a wheel notch keeps the point under the pointer still in the first frame")
+func notchWithReducedMotion() {
+    // Device point (600, 400) shows scene point (1000, 720). At 0.6 its offset is (600 - 600, 400 - 432).
+    expectReducedMotion(
+        .notch(factor: 1.2, at: ViewPoint(x: 300, y: 200)), to: Camera(scale: 0.6, offset: DevicePoint(x: 0, y: -32)))
+}
+
 @Test("A wheel notch after the view has been still glides from where the view is, from the first frame that shows it")
 func notchAfterIdle() {
     // Frame 0 is the last frame before the display link pauses; the notch's first frame reaches the
@@ -230,4 +261,32 @@ func glideTargetOnlyWhileGliding() {
     camera.receive(.pinch(factor: 1.1, at: ViewPoint(x: 600, y: 400)))
     _ = camera.draw(frame: 21)
     #expect(camera.glideTarget == nil)
+}
+
+@Test("A sheet is left where its view comes to rest, input no frame has drawn yet included, and none of that input reaches the next sheet; it comes back with the same spot at the centre and the same size in points on a view of another size and density")
+func sheetIsLeftAtRest() {
+    // Cmd-0 rests at scale 1 with the board's middle (1463, 1065.5) at the centre (1200, 800); a pan of 30 x 20 points
+    // moves that by 60 x 40 device pixels.
+    var camera = ViewCamera(.fitting(layout.bounds, in: viewport))
+    camera.receive(.actualSize)
+    _ = camera.draw(frame: 0)
+    _ = camera.draw(frame: 3)
+    camera.receive(.pan(ViewVector(dx: 30, dy: 20)))
+    let left = camera.settle(in: viewport, bounds: layout.bounds, cells: cells)
+    expectClose(left, scale: 1, offset: (-203, -225.5))
+    #expect(camera.shown == left)
+
+    let next = Camera(scale: 2, offset: DevicePoint(x: 5, y: 6))
+    camera.jump(to: next)
+    #expect(camera.draw(frame: 4) == next)
+
+    // The sheet shown was taken off the board: nothing settled it.
+    camera.receive(.zoomToFit)
+    camera.start(at: left)
+    #expect(camera.draw(frame: 5) == left)
+    #expect(camera.target == left)
+
+    // The scene point at the centre is (1200 + 203, 800 + 225.5). At 1 pixel per point the same size is scale 0.5.
+    let small = Viewport(size: ViewSize(width: 600, height: 400), backingScale: 1)
+    expectClose(SheetView(of: left, in: viewport).camera(in: small), scale: 0.5, offset: (300 - 1403 * 0.5, 200 - 1025.5 * 0.5))
 }

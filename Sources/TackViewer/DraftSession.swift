@@ -2,15 +2,17 @@ import Foundation
 import Synchronization
 import TackCore
 
-/// Images dropped together on a temporary board, to add as one round, one row in the order given,
-/// under a round id made once for the drop: the same drop added again, as when what came of it was
-/// lost, is added once.
+/// Images dropped together on a sheet of a temporary board, to add as one round, one row in the order
+/// given, under a round id made once for the drop: the same drop added again, as when what came of it
+/// was lost, is added once.
 public struct Drop: Equatable, Sendable {
     public let images: [ImportRequest]
+    public let sheet: SheetID
     public let round: RoundID
 
-    public init(_ images: [ImportRequest]) {
+    public init(_ images: [ImportRequest], on sheet: SheetID) {
         self.images = images
+        self.sheet = sheet
         round = .generate()
     }
 }
@@ -19,6 +21,8 @@ public struct Drop: Equatable, Sendable {
 public enum DraftWork: Equatable, Sendable {
     /// Add this drop's images as its round.
     case add(Drop)
+    /// Add this drop again, the last one begun on the board, whose add failed: only if it never committed.
+    case addAgain(Drop)
     /// Save the board in the confirmed folder by moving it.
     case save(to: ConfirmedDestination)
     /// Copy the board into the confirmed folder and keep the original temporary.
@@ -32,7 +36,7 @@ public enum DraftWork: Equatable, Sendable {
 
     public var kind: Kind {
         switch self {
-        case .add: .adding
+        case .add, .addAgain: .adding
         case .save: .saving
         case .copy: .copying
         case .trash: .trashing
@@ -70,11 +74,12 @@ public struct DraftOperation: Equatable, Sendable {
         let outcome: WorkOutcome
         switch work {
         case .add(let drop):
-            do throws(DraftStoreError) {
-                outcome = .added(try draft.appendRound(drop.images, as: drop.round))
-            } catch {
-                // Read under the lease the add held, so no other writer of the record came between.
-                outcome = .addFailed(error, DropCommit(of: drop.round, given: Result { () throws(DraftStoreError) in try draft.lastDrop() }))
+            outcome = add(drop) { onAppend throws(DraftStoreError) in
+                try draft.appendRound(drop.images, as: drop.round, to: .id(drop.sheet), onAppend: onAppend)
+            }
+        case .addAgain(let drop):
+            outcome = add(drop) { onAppend throws(DraftStoreError) in
+                try draft.addAgain(drop.images, as: drop.round, to: .id(drop.sheet), onAppend: onAppend)
             }
         case .save(let destination):
             outcome = .saved(save(to: destination))
@@ -86,6 +91,20 @@ public struct DraftOperation: Equatable, Sendable {
             outcome = .trashed(trash(moveToTrash))
         }
         return CompletedOperation(operation: self, outcome: outcome)
+    }
+
+    /// What came of `drop`, which `write` adds. After a failure the record is read under the lease the add held, so
+    /// no other writer of the record came between. The board `write` told of last is what it wrote when the drop
+    /// committed all the same.
+    private func add(_ drop: Drop, _ write: ((Board) -> Void) throws(DraftStoreError) -> RoundAdded) -> WorkOutcome {
+        var appended: Board?
+        do throws(DraftStoreError) {
+            return .added(try write { appended = $0 })
+        } catch {
+            let commit = DropCommit(of: drop.round, given: Result { () throws(DraftStoreError) in try draft.lastDrop() })
+            let pieces = commit == .committed ? appended.flatMap { SheetPieces(round: drop.round, on: $0) } : nil
+            return .addFailed(error, commit, pieces)
+        }
     }
 
     /// Moves the board to `destination`, unless it holds no round: the store would move a board at
@@ -171,7 +190,8 @@ public enum Retirement: Equatable, Sendable {
 /// What came of an operation's write, as the store gave it, and for Trash the Finder.
 private enum WorkOutcome: Sendable {
     case added(RoundAdded)
-    case addFailed(DraftStoreError, DropCommit)
+    /// With what the drop put on the board, when it committed and the add wrote it.
+    case addFailed(DraftStoreError, DropCommit, SheetPieces?)
     case saved(Result<DraftSaved, SaveFailure>)
     case copied(Result<BoardCopied, DraftStoreError>)
     case trashed(Result<Void, TrashFailure>)
@@ -198,8 +218,11 @@ public enum CloseAnswer: Equatable, Sendable {
 public enum DropCommit: Equatable, Sendable {
     /// The drop's round is on the board: the drop is not to be added again.
     case committed
-    /// The drop's round is not on the board: the same drop, added again, adds it once.
+    /// The drop's round is not on the board, which nothing changed since: the same drop, added again, adds it once.
     case notCommitted
+    /// The drop's round is not on the board, which changed since the drop began: it may have been there and removed, so
+    /// the drop is not to be added again.
+    case mayHaveBeenRemoved
     /// The record names another drop as the last begun, or none: what came of this drop is unknown,
     /// and it is neither added again nor taken as committed.
     case recordNamesOther(LastDrop?)
@@ -214,6 +237,7 @@ public enum DropCommit: Equatable, Sendable {
         switch lastDrop {
         case .success(.committed(round)): self = .committed
         case .success(.notCommitted(round)): self = .notCommitted
+        case .success(.mayHaveBeenRemoved(round)): self = .mayHaveBeenRemoved
         case .success(let other): self = .recordNamesOther(other)
         case .failure(let error): self = .unreadable(error)
         }
@@ -231,21 +255,28 @@ public enum TrashFailure: Error, Equatable, Sendable {
 /// A round committed to a temporary board, with the thumbnail files that could not be written: the
 /// round stands, and is not to be added again.
 public struct AddedRound: Equatable, Sendable {
+    /// The board as the add left it.
     public let board: Board
     public let round: Round
+    /// Whether the drop had put the round there before: this add wrote nothing.
+    public let wasThere: Bool
     public let thumbnailWarnings: [ThumbnailWarning]
 
-    public init(board: Board, round: Round, thumbnailWarnings: [ThumbnailWarning]) {
+    public init(board: Board, round: Round, wasThere: Bool = false, thumbnailWarnings: [ThumbnailWarning]) {
         self.board = board
         self.round = round
+        self.wasThere = wasThere
         self.thumbnailWarnings = thumbnailWarnings
     }
 
     public init(_ added: RoundAdded) {
-        self.init(board: added.board, round: added.round, thumbnailWarnings: added.thumbnailFailures.map {
+        self.init(board: added.board, round: added.round, wasThere: added.wasThere, thumbnailWarnings: added.thumbnailFailures.map {
             ThumbnailWarning(image: $0.image, error: $0.error)
         })
     }
+
+    /// What this add put on the board, as it was then; nil when it wrote nothing.
+    var pieces: SheetPieces? { wasThere ? nil : SheetPieces(round: round.id, on: board) }
 }
 
 /// A thumbnail file not written for `image`, and why: opening the board decodes the image instead.
@@ -279,7 +310,7 @@ public enum SaveFailure: Error, Equatable, Sendable {
         case .tack(.boardExists(let path)): self = .collision(path: path)
         case .destinationInside(let destination, let container): self = .unsafePlacement(destination: destination, container: container)
         case .otherVolume(_, let destination): self = .otherVolume(destination: destination)
-        case .tack, .inUse, .destinationFolderChanged, .copyRefused, .notADraft, .leftBehind: self = .failed(error)
+        case .tack, .inUse, .destinationFolderChanged, .copyRefused, .notADraft, .notAddedAgain, .leftBehind: self = .failed(error)
         }
     }
 }
@@ -300,6 +331,8 @@ public enum SessionEffect: Equatable, Sendable {
     /// The add's error, as the store gave it, and whether its drop committed: only a drop that did
     /// not is added again, and only as the same drop.
     case addFailed(DraftID, DraftStoreError, DropCommit)
+    /// What an add that failed put on the board all the same, just after its `addFailed`.
+    case kept(DraftID, SheetPieces)
     /// The board moved to `DraftSaved.board` and the draft is retired. `DraftSaved.folderLeft`
     /// names what stayed of its folder.
     case saved(DraftID, DraftSaved)
@@ -365,6 +398,16 @@ public struct DraftSession: ~Copyable, Sendable {
         return .run(operation)
     }
 
+    /// The drops being added to boards.
+    var adding: [Drop] {
+        held.values.compactMap { board in
+            switch board.running?.work {
+            case .add(let drop), .addAgain(let drop): drop
+            case .save, .copy, .trash, nil: nil
+            }
+        }
+    }
+
     /// Ends the operation `completed` ran with what came of it, when it is the one running on its
     /// board: a completion of an operation that ended already, or that another session started, or
     /// of an operation performed again, changes nothing and gives no effect.
@@ -377,10 +420,10 @@ public struct DraftSession: ~Copyable, Sendable {
         held[id]?.running = nil
         let effects: [SessionEffect]
         switch (operation.work, outcome) {
-        case (.add, .added(let added)):
+        case (.add, .added(let added)), (.addAgain, .added(let added)):
             effects = [.added(id, AddedRound(added))]
-        case (.add, .addFailed(let error, let commit)):
-            effects = [.addFailed(id, error, commit)]
+        case (.add, .addFailed(let error, let commit, let pieces)), (.addAgain, .addFailed(let error, let commit, let pieces)):
+            effects = [.addFailed(id, error, commit)] + (pieces.map { [.kept(id, $0)] } ?? [])
         case (.save, .saved(.success(let saved))):
             let closes = closing.contains(id)
             retire(id, as: .saved(board: saved.board))
@@ -396,7 +439,7 @@ public struct DraftSession: ~Copyable, Sendable {
             effects = [.trashed(id)]
         case (.trash, .trashed(.failure(let failure))):
             effects = [.trashFailed(id, failure)] + stopClosing(id)
-        case (.add, _), (.save, _), (.copy, _), (.trash, _):
+        case (.add, _), (.addAgain, _), (.save, _), (.copy, _), (.trash, _):
             preconditionFailure("\(outcome) does not answer \(operation.work) on temporary board \(id)")
         }
         return effects + advance()

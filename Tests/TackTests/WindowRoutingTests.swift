@@ -87,7 +87,7 @@ func launchAndReopen() throws {
     let request = try #require(routing.request(fixture.url("A.tack")).onlyResolve)
     let opened = routing.resolved(request, fixture.lookUp(fixture.url("A.tack")), active: true)
     let (a, watch) = try #require(opened.openedBoard)
-    #expect(opened == [.openBoard(a, path: fixture.folder.path("A.tack"), watch: watch, frameOf: nil, key: false)])
+    #expect(opened == [.openBoard(a, path: fixture.folder.path("A.tack"), watch: watch, screenOf: nil, key: false)])
     #expect(routing.windows == [second, a])
     var shownA = ShownBoard(a, watch)
     let readingA = try readings(of: fixture.folder.path("A.tack"))[0]
@@ -182,7 +182,7 @@ func blankBoardWaitsForItsOwnDrop() throws {
         if stage != "opened" { opened = app.run(dropped) }
         let (window, draft, watch) = try #require(opened.openedDraft, "\(stage)")
         let path = fixture.boardURL(draft).filePath
-        #expect(opened == [.window(.openDraft(window, draft, path: path, watch: watch, frameOf: blankBoard, key: true))], "\(stage)")
+        #expect(opened == [.window(.openDraft(window, draft, path: path, watch: watch, screenOf: blankBoard, key: true))], "\(stage)")
         #expect(try app.read(window) == [.window(.close(blankBoard))], "\(stage)")
         #expect(app.routing.windows == (stage == "opened" ? [window, windowA] : [windowA, window]), "\(stage)")
     }
@@ -226,10 +226,10 @@ func launchWithURLs() throws {
     let second = try #require(routing.request(fixture.url("B.tack")).onlyResolve)
     let openedA = routing.resolved(first, fixture.lookUp(fixture.url("A.tack")), active: true)
     let (windowA, watchA) = try #require(openedA.openedBoard)
-    #expect(openedA == [.openBoard(windowA, path: a, watch: watchA, frameOf: nil, key: false)])
+    #expect(openedA == [.openBoard(windowA, path: a, watch: watchA, screenOf: nil, key: false)])
     let openedB = routing.resolved(second, fixture.lookUp(fixture.url("B.tack")), active: true)
     let (windowB, watchB) = try #require(openedB.openedBoard)
-    #expect(openedB == [.openBoard(windowB, path: b, watch: watchB, frameOf: nil, key: false)])
+    #expect(openedB == [.openBoard(windowB, path: b, watch: watchB, screenOf: nil, key: false)])
     #expect(routing.untitled() == [])
     #expect(routing.windows == [windowA, windowB])
 
@@ -266,12 +266,12 @@ func launchWithURLs() throws {
     let local = try #require(fresh.request(localhost).onlyResolve)
     let openedLocal = fresh.resolved(local, fixture.lookUp(localhost), active: true)
     let (windowLocal, watchLocal) = try #require(openedLocal.openedBoard)
-    #expect(openedLocal == [.openBoard(windowLocal, path: b, watch: watchLocal, frameOf: nil, key: false)])
+    #expect(openedLocal == [.openBoard(windowLocal, path: b, watch: watchLocal, screenOf: nil, key: false)])
     // A board picked from the blank board opens at the blank board's frame, key while Tack is active.
     let picked = fresh.offer(from: freshBlankBoard)
     let openedPicked = fresh.resolved(picked, fixture.lookUp([.url(fixture.url("A.tack"))], on: .blankBoard), active: true)
     let (windowPicked, watchPicked) = try #require(openedPicked.openedBoard)
-    #expect(openedPicked == [.openBoard(windowPicked, path: a, watch: watchPicked, frameOf: freshBlankBoard, key: true)])
+    #expect(openedPicked == [.openBoard(windowPicked, path: a, watch: watchPicked, screenOf: freshBlankBoard, key: true)])
     #expect(fresh.windows == [freshBlankBoard, windowLocal, windowPicked])
 
     // Bench mode: no blank board, no recovery, no focus, only the board asked for.
@@ -282,7 +282,7 @@ func launchWithURLs() throws {
     #expect(bench.untitled() == [])
     let openedBench = bench.resolved(benchRequest, fixture.lookUp(fixture.url("A.tack")), active: true)
     let (windowBench, watchBench) = try #require(openedBench.openedBoard)
-    #expect(openedBench == [.openBoard(windowBench, path: a, watch: watchBench, frameOf: nil, key: false)])
+    #expect(openedBench == [.openBoard(windowBench, path: a, watch: watchBench, screenOf: nil, key: false)])
     #expect(bench.reopen(minimized: []) == [])
     #expect(bench.windows == [windowBench])
     #expect(bench.menu(key: windowBench) == MenuEligibility(save: false, saveAs: false, zoom: true))
@@ -380,7 +380,7 @@ func boardRegistry() throws {
 
     let openedA = try fixture.open("one/review.tack", &routing, active: true)
     let (windowA, watchA) = try #require(openedA.openedBoard)
-    #expect(openedA == [.openBoard(windowA, path: a, watch: watchA, frameOf: nil, key: false)])
+    #expect(openedA == [.openBoard(windowA, path: a, watch: watchA, screenOf: nil, key: false)])
     let again = try fixture.open("pick", &routing, active: true)
     let watchAgain = try #require(again.watchedAgain(windowA, key: false))
     #expect(watchAgain != watchA)
@@ -396,7 +396,7 @@ func boardRegistry() throws {
     #expect(routing.resolved(pickX, lookedUpX, active: true) == [.refuse(.board(unreadable), on: blankBoard)])
     let openedX = try fixture.open("X.tack", &routing, active: true)
     let (windowX, watchX) = try #require(openedX.openedBoard)
-    #expect(openedX == [.openBoard(windowX, path: x, watch: watchX, frameOf: nil, key: false)])
+    #expect(openedX == [.openBoard(windowX, path: x, watch: watchX, screenOf: nil, key: false)])
     #expect(routing.windows == [blankBoard, windowA, windowB, windowX])
 
     // A, then B, picked from the blank board; Tack is not active once B's lookup ends. A's lookup ends
@@ -471,7 +471,7 @@ func presentedRequests() throws {
     let (pickB, lookedUpB) = fixture.pick("two/review.tack", from: blankBoard, &routing)
     let openedB = routing.resolved(pickB, lookedUpB, active: false)
     let (windowB, watchB) = try #require(openedB.openedBoard)
-    #expect(openedB == [.openBoard(windowB, path: b, watch: watchB, frameOf: blankBoard, key: false)])
+    #expect(openedB == [.openBoard(windowB, path: b, watch: watchB, screenOf: blankBoard, key: false)])
     #expect(routing.isCurrent(watchB, in: windowB))
     var shownB = ShownBoard(windowB, watchB)
     let readingB = try readings(of: b)[0]
@@ -537,6 +537,17 @@ func presentedRequests() throws {
     #expect(both.closed(windowOld) == [])
     #expect(both.boardPaths == [a, b])
 
+    // The folder A's window shows moved, asked for at its place now before that window's watcher said so: A's window
+    // would read the path the folder left.
+    let moved = fixture.folder.path("one/moved.tack")
+    try #require(rename(a, moved) == 0)
+    let (windowMoved, watchMoved) = try #require(try fixture.open("one/moved.tack", &both, active: true).openedBoard)
+    #expect(windowMoved != windowA)
+    #expect(both.boardPaths == [moved, a, b])
+    #expect(both.isCurrent(watchMoved, in: windowMoved))
+    #expect(both.closed(windowMoved) == [])
+    try #require(rename(moved, a) == 0)
+
     // A link in a folder that may not be searched: the lookup cannot resolve it, and its window
     // cannot read it. Once the folder may be searched again, A opened by its real path and the
     // link asked for again, the link leads to A's window and its own window closes.
@@ -546,7 +557,7 @@ func presentedRequests() throws {
     var denied = WindowRouting(bench: false)
     let failed = try fixture.open("locked/alias", &denied, active: true)
     let (windowAlias, watchAlias) = try #require(failed.openedBoard)
-    #expect(failed == [.openBoard(windowAlias, path: fixture.folder.path("locked/alias"), watch: watchAlias, frameOf: nil, key: false)])
+    #expect(failed == [.openBoard(windowAlias, path: fixture.folder.path("locked/alias"), watch: watchAlias, screenOf: nil, key: false)])
     var shownAlias = ShownBoard(windowAlias, watchAlias)
     let deniedReading = try readings(of: fixture.folder.path("locked/alias"))[0]
     guard case .failure(let deniedError) = deniedReading else { Issue.record("\(deniedReading) read a board through a folder that may not be searched"); return }
@@ -689,7 +700,6 @@ func refusalWords() throws {
         ([.url(fixture.url("Folder"))], .blankBoard, "Folder ‘Folder’ can’t be added. Drop image files or one Tack board."),
         ([.url(fixture.url("gone.png"))], .blankBoard, "Can’t read ‘gone.png’. No such file or directory."),
         ([.url(fixture.url("X.tack"))], .blankBoard, "Can’t open ‘X.tack’. \(fixture.folder.path("X.tack/board.json")) at .rounds[0].columns: expected a whole number of at least 1, found 0."),
-        ([.url(fixture.url("p.png"))], .savedBoard, "This board is saved. Use New Board and drop the images there to start a temporary board."),
     ]
     for (offer, target, words) in cases {
         guard case .refused(let refusal) = Resolution(offer, on: target, drafts: fixture.drafts).intent else {
@@ -698,6 +708,7 @@ func refusalWords() throws {
         }
         #expect(refusal.message == words, "\(offer)")
     }
+    #expect(DropRefusal.noSheetShown.message == "This window shows no sheet yet. Try again once it does.")
     #expect(DraftRequest.busyMessage == "This temporary board is open in another copy of Tack.")
 }
 
@@ -758,7 +769,7 @@ func pickedBoards() throws {
     // as it shows.
     let located = fixture.choose(routing.pick([.url(URL(filePath: moved))], from: blankBoard), &routing, active: true)
     let (window, watch) = try #require(located.openedBoard)
-    #expect(located == [.openBoard(window, path: moved, watch: watch, frameOf: blankBoard, key: true)])
+    #expect(located == [.openBoard(window, path: moved, watch: watch, screenOf: blankBoard, key: true)])
     var shown = ShownBoard(window, watch)
     #expect(shown.show(try readings(of: moved)[0], &routing) == [.close(blankBoard), .noteRecent(URL(filePath: moved))])
 
@@ -775,7 +786,7 @@ func pickedBoards() throws {
     var empty = WindowRouting(bench: false)
     let fromMenu = fixture.choose(empty.pick([.url(URL(filePath: a))], from: nil), &empty, active: true)
     let (first, firstWatch) = try #require(fromMenu.openedBoard)
-    #expect(fromMenu == [.openBoard(first, path: a, watch: firstWatch, frameOf: nil, key: true)])
+    #expect(fromMenu == [.openBoard(first, path: a, watch: firstWatch, screenOf: nil, key: true)])
     let refused = fixture.choose(empty.pickRecent(fixture.url("X.tack"), from: nil), &empty, active: true)
     let problem = try #require(refused.problemWindow)
     #expect(refused == [.showProblem(problem, malformed)])
@@ -786,7 +797,7 @@ func pickedBoards() throws {
     #expect(empty.closed(first) == [])
     let late = fixture.choose(empty.pick([.url(URL(filePath: a))], from: first), &empty, active: false)
     let (again, againWatch) = try #require(late.openedBoard)
-    #expect(late == [.openBoard(again, path: a, watch: againWatch, frameOf: nil, key: false)])
+    #expect(late == [.openBoard(again, path: a, watch: againWatch, screenOf: nil, key: false)])
 }
 
 extension Array where Element == DraftEffect {
@@ -833,7 +844,7 @@ struct HeldDraftsFixture {
 
     func board(_ id: DraftID) throws -> Board { try BoardFolder.open(at: boardURL(id)).read() }
 
-    func drop(_ names: String...) -> Drop { Drop(names.map(request)) }
+    func drop(_ names: String...) -> Drop { Drop(names.map(request), on: .initial) }
 
     /// Makes a temporary board of the image `name` and has `routing` hold it, as the app does.
     func hold(_ name: String, _ routing: inout DraftRouting) throws -> DraftID {
@@ -1148,7 +1159,7 @@ func oneWriteSurvivesLateDelivery() throws {
     }
 }
 
-@Test("T5: a round committed with thumbnails it could not write keeps its warnings in the images' order and is not added again; a failed add says why, in the store's error, and only a drop its record says did not commit is offered again, as the same drop, once, beside what tack add added meanwhile; one that committed leads to another reading of the board, and one whose outcome is unknown to nothing; the verdict taken as the add failed counts, whatever the files say later; a board at the last revision and an image stored with other bytes, as a link or behind one refuse the add, and a stored image that is gone is stored again")
+@Test("T5: a round committed with thumbnails it could not write keeps its warnings in the images' order and is not added again; a failed add says why, in the store's error, and only a drop its record says did not commit is offered again, as the same drop, once, beside what tack add added before; one that committed leads to another reading of the board, and one whose outcome is unknown to nothing; the verdict taken as the add failed counts, whatever the files say later; a board at the last revision and an image stored with other bytes, as a link or behind one refuse the add, and a stored image that is gone is stored again")
 func warningsAndFailuresKeepTheirDrop() throws {
     let fixture = try HeldDraftsFixture()
     var routing = DraftRouting(store: fixture.store)
@@ -1180,19 +1191,19 @@ func warningsAndFailuresKeepTheirDrop() throws {
     let e = try fixture.hold("a.png", &routing)
     let plain = fixture.folder.path("plain.png")
     try Data("just text\n".utf8).write(to: URL(filePath: plain))
+    #expect(try tack("add", fixture.boardURL(e).filePath, "c.png", in: fixture.folder).status == 0)
     let plainDrop = fixture.drop("plain.png")
     let failing = try #require(routing.begin(.add(plainDrop), on: e).operation)
     #expect(routing.complete(failing.perform(movingToTrash: noTrash)) == [.addFailed(e, .tack(.notAnImage(path: plain)), .notCommitted)])
-    #expect(try fixture.board(e).revision == Revision(1))
+    #expect(try fixture.board(e).revision == Revision(2))
     #expect(routing.retryOffer(for: e) == plainDrop)
     #expect(routing.retry(warnedDrop, on: e) == nil)
 
-    // With the image put right, and a round tack add added since, the drop added again when asked is
-    // an operation of its own for the same round, which the board then holds once.
+    // With the image put right, the drop added again when asked is an operation of its own for the same
+    // round, which the board then holds once, beside the round tack add added before.
     try writeImage(plain, width: 5, height: 4, shade: 40)
-    #expect(try tack("add", fixture.boardURL(e).filePath, "c.png", in: fixture.folder).status == 0)
     let retry = try #require(routing.retry(plainDrop, on: e)?.operation)
-    #expect(retry.work == .add(plainDrop) && retry.id != failing.id)
+    #expect(retry.work == .addAgain(plainDrop) && retry.id != failing.id)
     #expect(routing.retryOffer(for: e) == nil)
     #expect(routing.retry(plainDrop, on: e) == nil)
     #expect(routing.complete(retry.perform(movingToTrash: noTrash)) == [.added(e, try fixture.added(plainDrop, to: e))])
@@ -1242,6 +1253,7 @@ func warningsAndFailuresKeepTheirDrop() throws {
     // No disk failure here leaves a round committed: its verdict leads to another reading alone.
     #expect(DropCommit.committed.next == .readAgain)
     #expect(DropCommit.notCommitted.next == .offerRetry)
+    #expect(DropCommit.mayHaveBeenRemoved.next == .checkBoard)
     #expect(DropCommit.recordNamesOther(nil).next == .nothing)
     #expect(DropCommit.recordNamesOther(.notCommitted(plainDrop.round)).next == .nothing)
     #expect(DropCommit.unreadable(rolledBack).next == .nothing)
@@ -1812,6 +1824,8 @@ private final class AppDriver {
     var active = true
     /// The key window.
     var key: WindowID?
+    /// The files made of images pasted.
+    private(set) var pastedFiles: [PastedFile] = []
     /// What each board window reads: its board's path, its watcher now and its BoardStatus.
     private var boards: [WindowID: (path: String, watch: WatchGeneration, status: BoardStatus)] = [:]
 
@@ -1847,8 +1861,17 @@ private final class AppDriver {
             case .write(let operation): waiting += routing.completed(operation.perform(movingToTrash: bin.move), key: key)
             case .copy(let copy): waiting += routing.copied(copy.perform(), key: key)
             case .picture(let picture): waiting += routing.pictured(picture.perform())
+            case .change(let write): waiting += routing.changed(write.perform())
+            case .add(let write): waiting += routing.added(write.perform())
+            case .convert(let paste):
+                let completed = paste.perform()
+                if case .success(let file) = completed.outcome { pastedFiles.append(file) }
+                waiting += routing.converted(completed, active: active)
+            case .discard(let file): file.remove()
             case .scan(let scan): waiting += routing.recovered(scan.perform(), active: active)
             case .trash(let trash): waiting += routing.trashed(trash.perform(movingToTrash: bin.move))
+            // The window keeps what was dropped on it, to undo.
+            case .dropped: break
             default:
                 follow(effect)
                 others.append(effect)
@@ -1862,6 +1885,9 @@ private final class AppDriver {
         }
         return others
     }
+
+    /// Whether each of the files made of images pasted is there still.
+    var pastedFilesStay: [Bool] { pastedFiles.map { FileManager.default.fileExists(atPath: $0.url.filePath) } }
 
     private func follow(_ effect: AppEffect) {
         switch effect {
@@ -1885,6 +1911,37 @@ private final class AppDriver {
         return run(routing.read(reading, by: board.watch, in: window, status: board.status))
     }
 
+    /// Has the window, which read its board, type `name` for its first sheet and leave the field, and gives what routing
+    /// makes of that: the name is not written yet.
+    func rename(in window: WindowID, to name: String) throws -> [AppEffect] {
+        var editing = SheetEditing()
+        editing.begin(.initial, in: try #require(boards[window]).status)
+        editing.type(name)
+        guard case .write(let change) = editing.commit(leaving: true) else { preconditionFailure("\(name) is nothing to write") }
+        return routing.change(change, on: window)
+    }
+
+    /// Has the window, which read its board, type `name` for its first sheet, press Return, type `rest` while the name is
+    /// written and leave the field, and gives what routing makes of each.
+    func rename(in window: WindowID, to name: String, then rest: String) throws -> (name: [AppEffect], rest: [AppEffect]) {
+        var editing = SheetEditing()
+        editing.begin(.initial, in: try #require(boards[window]).status)
+        editing.type(name)
+        let first = try #require(editing.commit(leaving: false).change)
+        let given = routing.change(first, on: window)
+        editing.type(rest)
+        return (given, routing.change(try #require(editing.commit(leaving: true).change), on: window))
+    }
+
+    /// Has the plus pressed in the window, which read its board, and gives what routing makes of that.
+    func pressPlus(in window: WindowID) throws -> [AppEffect] {
+        var editing = SheetEditing()
+        guard let change = editing.makeSheet(in: try #require(boards[window]).status, answered: 0) else {
+            preconditionFailure("the window \(window) shows no board")
+        }
+        return routing.change(change, on: window)
+    }
+
     /// Launches with no board to open and gives the blank board shown.
     func launch() throws -> WindowID {
         try #require(run(routing.untitled()).shownBlankBoard)
@@ -1906,7 +1963,7 @@ func orderedPickerAndBlankBoardDrop() throws {
         let effects = app.run(dropped ? app.routing.drop(offer, on: blankBoard) : app.routing.pick(offer, from: blankBoard))
         let (window, draft, watch) = try #require(effects.openedDraft)
         let path = fixture.boardURL(draft).filePath
-        #expect(effects == [.window(.openDraft(window, draft, path: path, watch: watch, frameOf: blankBoard, key: true))])
+        #expect(effects == [.window(.openDraft(window, draft, path: path, watch: watch, screenOf: blankBoard, key: true))])
         let board = try fixture.board(draft)
         #expect(board.revision == Revision(1))
         try #require(board.rounds.count == 1)
@@ -1930,7 +1987,7 @@ func orderedPickerAndBlankBoardDrop() throws {
         // A saved board dropped on the temporary board opens in a window of its own.
         let apart = app.run(app.routing.drop([.url(saved)], on: window))
         let (other, otherWatch) = try #require(apart.openedBoard)
-        #expect(apart == [.window(.openBoard(other, path: saved.filePath, watch: otherWatch, frameOf: nil, key: true))])
+        #expect(apart == [.window(.openBoard(other, path: saved.filePath, watch: otherWatch, screenOf: nil, key: true))])
         #expect(try app.read(other) == [.window(.noteRecent(saved))])
         #expect(app.routing.windows == [window, other])
         #expect(try fixture.board(draft) == board)
@@ -1955,8 +2012,8 @@ func orderedPickerAndBlankBoardDrop() throws {
         }
         let effects = app.run(app.routing.opened(made, active: app.active))
         let (window, draft, watch) = try #require(effects.openedDraft, "\(since)")
-        let frameOf = since == "Tack is behind" ? blankBoard : nil
-        #expect(effects == [.window(.openDraft(window, draft, path: fixture.boardURL(draft).filePath, watch: watch, frameOf: frameOf, key: false))], "\(since)")
+        let screenOf = since == "Tack is behind" ? blankBoard : nil
+        #expect(effects == [.window(.openDraft(window, draft, path: fixture.boardURL(draft).filePath, watch: watch, screenOf: screenOf, key: false))], "\(since)")
         #expect(app.routing.windows == left + [window], "\(since)")
         #expect(try app.read(window) == (since == "Tack is behind" ? [.window(.close(blankBoard))] : []), "\(since)")
         #expect(app.routing.opened(made, active: true) == [], "\(since)")
@@ -2012,8 +2069,9 @@ func orderedPickerAndBlankBoardDrop() throws {
     let effects = app.routing.take([.opened(draft, first: first)], for: try making(), active: true)
     let (window, _, watch) = try #require(effects.openedDraft)
     #expect(effects == [
-        .window(.openDraft(window, draft, path: fixture.boardURL(draft).filePath, watch: watch, frameOf: blankBoard, key: true)),
+        .window(.openDraft(window, draft, path: fixture.boardURL(draft).filePath, watch: watch, screenOf: blankBoard, key: true)),
         .window(.say(.added(warnings), on: window)),
+        .dropped(try #require(SheetPieces(round: round.id, on: board)), on: window),
     ])
     #expect(WindowNews.added(warnings).message == "Images added. Some previews couldn’t be saved.")
     #expect(WindowNews.added(warnings).details == round.panels.map(\.image).map {
@@ -2071,7 +2129,8 @@ func dropRechecksWholeOffer() throws {
         }
         try unchanged(what)
     }
-    #expect(app.run(app.routing.drop([image], on: saved)) == [.window(.refuse(.savedReadOnly, on: saved))])
+    // Its window has not read it, so it shows no sheet for them.
+    #expect(app.run(app.routing.drop([image], on: saved)) == [.window(.refuse(.noSheetShown, on: saved))])
 
     // The hover tells by the names alone what a drop does; the drop looks at the files again.
     let passing = folder.path("P.png")
@@ -2080,7 +2139,7 @@ func dropRechecksWholeOffer() throws {
         (blankBoard, [.url(URL(filePath: passing))], DropHint(text: "Start Temporary Board", takes: true)),
         (window, [.url(URL(filePath: passing))], DropHint(text: "Add as New Round", takes: true)),
         (window, [a], DropHint(text: "Open Board", takes: true)),
-        (saved, [image], DropHint(text: "This board is saved. Use New Board and drop the images there to start a temporary board.", takes: false)),
+        (saved, [image], DropHint(text: "Add as New Round", takes: true)),
         (blankBoard, [a, image], DropHint(text: "Drop one board by itself, or drop images together.", takes: false)),
         (blankBoard, [image, .notAFile], DropHint(text: "Drop files from Finder. Save the image to disk first.", takes: false)),
         (blankBoard, [.url(URL(string: "https://example.com/a.png")!)], DropHint(text: "Drop files from Finder. Save the image to disk first.", takes: false)),
@@ -2205,7 +2264,7 @@ func recordedReopenReusesLease() throws {
     let blankBoard = try app.launch()
     let opened = app.run(app.routing.request(fixture.boardURL(d)))
     let (window, _, watch) = try #require(opened.openedDraft)
-    #expect(opened == [.window(.openDraft(window, d, path: fixture.boardURL(d).filePath, watch: watch, frameOf: nil, key: false))])
+    #expect(opened == [.window(.openDraft(window, d, path: fixture.boardURL(d).filePath, watch: watch, screenOf: nil, key: false))])
     #expect(try app.read(window) == [.window(.close(blankBoard))])
     #expect(app.routing.windows == [window])
 
@@ -2402,7 +2461,7 @@ func collisionAndIndependentCopy() throws {
     let receipt = BoardCopied(board: c, revision: Revision(1), flushFailed: nil, stagingLeft: nil)
     #expect(copied == [
         .window(.say(.copied(receipt), on: window)),
-        .window(.openBoard(windowC, path: c.filePath, watch: watchC, frameOf: nil, key: true)),
+        .window(.openBoard(windowC, path: c.filePath, watch: watchC, screenOf: nil, key: true)),
     ])
     #expect(WindowNews.copied(receipt).message == "Copy saved as ‘C.tack’. The original stays open. Later changes won’t be shared.")
     #expect(WindowNews.copied(receipt).details == c.filePath)
@@ -2426,7 +2485,7 @@ func collisionAndIndependentCopy() throws {
     let (windowC2, watchC2) = try #require(copiedA.openedBoard)
     #expect(copiedA == [
         .window(.say(.copied(BoardCopied(board: c2, revision: Revision(1), flushFailed: nil, stagingLeft: nil)), on: windowA)),
-        .window(.openBoard(windowC2, path: c2.filePath, watch: watchC2, frameOf: nil, key: false)),
+        .window(.openBoard(windowC2, path: c2.filePath, watch: watchC2, screenOf: nil, key: false)),
     ])
     #expect(try app.read(windowC2) == [.window(.noteRecent(c2))])
     #expect(try tack("add", "A.tack", "b.png", in: folder).status == 0)
@@ -2460,7 +2519,7 @@ func collisionAndIndependentCopy() throws {
             let opened = try #require(effects.openedBoard)
             #expect(effects == [
                 .window(.say(.copied(BoardCopied(board: place, revision: Revision(2), flushFailed: nil, stagingLeft: nil)), on: windowA)),
-                .window(.openBoard(opened.window, path: place.filePath, watch: opened.watch, frameOf: nil, key: false)),
+                .window(.openBoard(opened.window, path: place.filePath, watch: opened.watch, screenOf: nil, key: false)),
             ])
             #expect(app.run(app.routing.answer(.cancel, to: question)) == [.replyToQuit(false)])
         }
@@ -2587,7 +2646,473 @@ func quitWaitsForPicture() throws {
     #expect(FileManager.default.fileExists(atPath: fixture.folder.path("Last.png")))
 }
 
-@Test("A PNG that could not be made is said in the words of what was asked, Share… or Export as PNG…, on the window it was asked from, or in a window of its own while a save of the temporary board is about to replace that one")
+/// The names of the sheets of the board at `path`, in order.
+private func sheetNames(_ path: String) throws -> [String] {
+    try BoardFolder.open(at: URL(filePath: path)).read().sheets.map(\.name.rawValue)
+}
+
+@Test("Save As… waits while a name is written on the board, and the copy then has that name")
+func saveAsWaitsForTheName() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let (window, _, _) = try #require(app.run(app.routing.pick([.url(fixture.url("a.png"))], from: nil)).openedDraft)
+    let place = fixture.url("Copy.tack")
+    _ = try app.read(window)
+
+    let renaming = try app.rename(in: window, to: "Plan")
+    #expect(app.routing.waits(.saveAs, on: window) == true)
+    #expect(app.run(renaming).last == .saveAsAgain(window))
+    #expect(app.routing.waits(.saveAs, on: window) == false)
+    _ = app.run(app.routing.copy(window, to: place))
+    #expect(try sheetNames(place.filePath) == ["Plan"])
+}
+
+@Test("A temporary board stays where it is while a name is written on it: Save… waits, also with a place chosen for the board, then the board moves with the name on it and leaves nothing behind; a name refused drops the save, says why, and the next Save… goes through")
+func saveWaitsForTheName() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let (window, d, _) = try #require(app.run(app.routing.pick([.url(fixture.url("a.png"))], from: nil)).openedDraft)
+    let board = fixture.boardURL(d).filePath, place = fixture.url("S.tack")
+    #expect(try tack("add", board, "--new-sheet", "Taken", "b.png", in: fixture.folder).status == 0)
+    _ = try app.read(window)
+
+    let taken = try #require(SheetName("Taken"))
+    let refused = try app.rename(in: window, to: "Taken")
+    #expect(app.routing.waits(.save, on: window) == true)
+    #expect(app.run(refused).last == .window(.say(.notRenamed(.initial, to: "Taken", .failed(.duplicateSheet(taken, board: board))), on: window)))
+
+    let renaming = try app.rename(in: window, to: "Plan")
+    // What was asked for last is what waits: no sheet is made.
+    #expect(try app.pressPlus(in: window) == [])
+    #expect(app.routing.waits(.save, on: window) == true)
+    #expect(app.routing.save(window, to: place) == [])
+    #expect(try sheetNames(board) == ["Sheet 1", "Taken"])
+    #expect(app.run(renaming).dropFirst() == [.window(.say(.sheetChanged, on: window)), .saveAgain(window)])
+    #expect(try sheetNames(board) == ["Plan", "Taken"])
+
+    #expect(app.routing.waits(.save, on: window) == false)
+    let saving = app.routing.save(window, to: place)
+    #expect(try app.pressPlus(in: window) == [.window(.say(.busy(.saving), on: window))])
+    #expect(app.routing.namesSheets(in: window) == false)
+    guard case .window(.replace(window, _, place.filePath, _, _))? = app.run(saving).first else {
+        Issue.record("the board was not saved once its sheet had its name")
+        return
+    }
+    #expect(try sheetNames(place.filePath) == ["Plan", "Taken"])
+    #expect(try listing(fixture.store.root.filePath) == [])
+}
+
+@Test("A saved board's window asked to close while a name is written on its board closes once it is written, and the app asked to quit then quits; a name refused stops each once and says why, and the next try goes through")
+func closeAndQuitWaitForTheName() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let board = fixture.folder.path("A.tack"), taken = try #require(SheetName("Taken"))
+    #expect(try tack("add", "A.tack", "--new-sheet", "Taken", "b.png", in: fixture.folder).status == 0)
+    let (window, _) = try #require(app.run(app.routing.request(fixture.url("A.tack"))).openedBoard)
+    _ = try app.read(window)
+    let refusal = AppEffect.window(.say(.notRenamed(.initial, to: "Taken", .failed(.duplicateSheet(taken, board: board))), on: window))
+
+    let refused = try app.rename(in: window, to: "Taken")
+    #expect(app.routing.close(window) == .later([]))
+    #expect(app.run(refused).dropFirst() == [refusal])
+    let refusedAgain = try app.rename(in: window, to: "Taken")
+    #expect(app.routing.requestQuit() == .later([]))
+    #expect(app.run(refusedAgain).dropFirst() == [refusal, .replyToQuit(false)])
+    app.routing.quitReplied()
+
+    let renaming = try app.rename(in: window, to: "Plan")
+    #expect(app.routing.close(window) == .later([]))
+    #expect(try sheetNames(board) == ["Sheet 1", "Taken"])
+    #expect(app.run(renaming).dropFirst() == [.window(.say(.sheetChanged, on: window)), .closeAgain(window)])
+    #expect(try sheetNames(board) == ["Plan", "Taken"])
+    #expect(app.routing.close(window) == .now)
+
+    _ = try app.read(window)
+    let renamingAgain = try app.rename(in: window, to: "Final")
+    #expect(app.routing.requestQuit() == .later([]))
+    #expect(app.run(renamingAgain).dropFirst() == [.window(.say(.sheetChanged, on: window)), .replyToQuit(true)])
+    #expect(try sheetNames(board) == ["Final", "Taken"])
+}
+
+@Test("What was typed while a name was written is written before a close or a quit that waits goes on, and before the plus makes its sheet; it is dropped with the name before it when that one is refused, which stops the close or the quit", arguments: [true, false])
+func closeAndQuitWaitForWhatWasTypedSince(quits: Bool) throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let board = fixture.folder.path("A.tack"), taken = try #require(SheetName("Taken"))
+    #expect(try tack("add", "A.tack", "--new-sheet", "Taken", "b.png", in: fixture.folder).status == 0)
+    let (window, _) = try #require(app.run(app.routing.request(fixture.url("A.tack"))).openedBoard)
+    _ = try app.read(window)
+    func end() -> Ending { quits ? app.routing.requestQuit() : app.routing.close(window) }
+
+    let refused = try app.rename(in: window, to: "Taken", then: "Taken 2")
+    #expect(refused.rest == [])
+    #expect(end() == .later([]))
+    #expect(app.run(refused.name).dropFirst() == [
+        .window(.say(.notRenamed(.initial, to: "Taken", .failed(.duplicateSheet(taken, board: board))), on: window)),
+    ] + (quits ? [.replyToQuit(false)] : []))
+    if quits { app.routing.quitReplied() }
+    #expect(try sheetNames(board) == ["Sheet 1", "Taken"])
+
+    let plus = try app.rename(in: window, to: "Plan", then: "Plan B")
+    #expect(try app.pressPlus(in: window) == [])
+    _ = app.run(plus.name)
+    // The plus takes the lowest number free once the names are written.
+    #expect(try sheetNames(board) == ["Plan B", "Taken", "Sheet 1"])
+
+    _ = try app.read(window)
+    let renaming = try app.rename(in: window, to: "Final", then: "Final cut")
+    #expect(renaming.rest == [])
+    #expect(end() == .later([]))
+    #expect(app.run(renaming.name).filter { if case .changed = $0 { false } else { true } } == [
+        .window(.say(.sheetChanged, on: window)), .window(.say(.sheetChanged, on: window)),
+        quits ? .replyToQuit(true) : .closeAgain(window),
+    ])
+    #expect(try sheetNames(board) == ["Final cut", "Taken", "Sheet 1"])
+}
+
+@Test("A quit that waits for a name to be written is answered no, once, when a question a close asked before it is cancelled, or a move to the Trash asked for before it fails; nothing is asked once the name is written")
+func quitWaitingForTheNameIsStopped() throws {
+    for isTrashed in [false, true] {
+        let fixture = try HeldDraftsFixture()
+        let app = try AppDriver(fixture)
+        let (temporary, d, _) = try #require(app.run(app.routing.pick([.url(fixture.url("a.png"))], from: nil)).openedDraft)
+        let (window, _) = try #require(app.run(app.routing.request(fixture.url("A.tack"))).openedBoard)
+        _ = try app.read(window)
+        guard case .later(let asking) = app.routing.close(temporary), let question = asking.question else {
+            Issue.record("closing a temporary board asked nothing")
+            return
+        }
+        let failure = try TrashObstacle.strayFile.place(before: d, in: app.bin, fixture)
+        let trashing = isTrashed ? app.routing.answer(.trash, to: question) : []
+        let renaming = try app.rename(in: window, to: "Plan")
+        #expect(app.routing.requestQuit() == .later([]))
+
+        let stopped = isTrashed ? app.run(trashing) : app.run(app.routing.answer(.cancel, to: question))
+        #expect(stopped == (isTrashed ? [.window(.say(.notTrashed(failure), on: temporary)), .replyToQuit(false)] : [.replyToQuit(false)]))
+        if stopped.contains(.replyToQuit(false)) { app.routing.quitReplied() }
+        #expect(app.run(renaming).dropFirst() == [.window(.say(.sheetChanged, on: window))])
+        #expect(try sheetNames(fixture.folder.path("A.tack")) == ["Plan"])
+    }
+}
+
+@Test("Images dropped on a temporary board go to the sheet shown when they landed, and Share… and Export… draw the one shown when they were asked for, whichever sheet the window shows by the time the work runs; a PNG is named for its sheet when the board has several, within the length a file name can have")
+func dropsAndPicturesGoToTheSheetShownThen() throws {
+    let fixture = try HeldDraftsFixture()
+    try writeImage(fixture.folder.path("wide.png"), width: 200, height: 100)
+    try writeImage(fixture.folder.path("square.png"), width: 100, height: 100)
+    let app = try AppDriver(fixture)
+    let (window, d, _) = try #require(app.run(app.routing.pick([.url(fixture.url("wide.png"))], from: nil)).openedDraft)
+    let board = fixture.boardURL(d).filePath
+    var status = BoardStatus()
+    _ = status.apply(.success(try readSnapshot(board)))
+    #expect(status.picturedSheet == PicturedSheet(id: .initial, name: nil, folderID: try folderID(of: board)))
+
+    let long = String(repeating: "x", count: 300)
+    for name in ["Step 2", long] {
+        #expect(try tack("add", board, "--new-sheet", name, "square.png", in: fixture.folder).status == 0)
+    }
+    _ = status.apply(.success(try readSnapshot(board)))
+    let ids = status.tabs.map(\.id)
+
+    // Bounds 100 x 148 for the square image under its label band, so 2000 x 2960; the first sheet's are 200 x 148.
+    for (id, name) in [(ids[1], "Untitled Step 2.png"), (ids[2], "Untitled \(String(repeating: "x", count: 242)).png")] {
+        _ = status.select(id, leaving: nil)
+        let asked = try #require(status.picturedSheet)
+        _ = status.select(ids[0], leaving: nil)
+        let folder = ShareFolder()
+        defer { folder.remove() }
+        let place = folder.url.appending(path: name)
+        #expect(app.run(app.routing.picture(of: window, showing: asked, for: .share(folder, fromControls: false)))
+            == [.offer(place, in: folder, on: window, fromControls: false)])
+        #expect(try pixelSize(of: place) == [2000, 2960])
+        let export = fixture.url("\(id).png")
+        #expect(app.run(app.routing.picture(of: window, showing: asked, for: .export(to: export))) == [])
+        #expect(try pixelSize(of: export) == [2000, 2960])
+    }
+
+    #expect(app.run(app.routing.drop([.url(fixture.url("b.png"))], on: window, showing: ids[1])) == [.window(.say(.added([]), on: window))])
+    #expect(try readSnapshot(board).board.sheets.map(\.rounds.count) == [1, 2, 1])
+    // A window that has not read its board yet is to show its first sheet.
+    #expect(app.run(app.routing.drop([.url(fixture.url("b.png"))], on: window, showing: nil)) == [.window(.say(.added([]), on: window))])
+    #expect(try readSnapshot(board).board.sheets.map(\.rounds.count) == [2, 2, 1])
+}
+
+@Test("Images dropped on a saved board go to the sheet its window showed then, in the order given and as one round, whichever sheet it shows once they are looked up; one that is refused leaves the board as it was, and they are not offered to be added again")
+func imagesGoToTheSheetOfASavedBoardShownThen() throws {
+    let fixture = try HeldDraftsFixture()
+    let folder = fixture.folder
+    try #require(try tack("add", "A.tack", "--new-sheet", "X", "c.png", in: folder).status == 0)
+    let app = try AppDriver(fixture)
+    let a = fixture.url("A.tack")
+    let (window, _) = try #require(app.run(app.routing.request(a)).openedBoard)
+    _ = try app.read(window)
+    let shown = try folderID(of: a.filePath)
+    let (y, x) = try (SheetID.initial, #require(readSnapshot(a.filePath).board.sheets.last).id)
+
+    // Dropped with X shown and looked up once the window shows Y, where nothing more is dropped.
+    let held = app.routing.drop([.url(fixture.url("b.png")), .url(fixture.url("a.png"))], on: window, showing: x, in: shown)
+    let effects = app.run(held)
+    let board = try readSnapshot(a.filePath).board
+    #expect(board.revision == Revision(2) && board.sheets.map(\.rounds.count) == [0, 2])
+    let round = try #require(board.sheets[1].rounds.last)
+    #expect(try round.columns.value == 2 && round.panels.map { try fileBytes("\(a.filePath)/\($0.image.path)") }
+        == ["b.png", "a.png"].map { try fileBytes(folder.path($0)) })
+    let pieces = try #require(SheetPieces(round: round.id, on: board))
+    #expect(effects == [.added(.added(pieces, [], failure: nil), in: shown, on: window), .window(.say(.added([]), on: window))])
+
+    try Data(fileBytes(folder.path("a.png")).dropLast(20)).write(to: fixture.url("cut.png"))
+    let before = try fileBytes("\(a.filePath)/board.json")
+    let refusal = RoundRefusal.failed(.imageTruncated(path: folder.path("cut.png")))
+    #expect(app.run(app.routing.drop([.url(fixture.url("a.png")), .url(fixture.url("cut.png"))], on: window, showing: y, in: shown))
+        == [.added(.refused(refusal), in: shown, on: window), .window(.say(.notPut(refusal), on: window))])
+    #expect(WindowNews.notPut(refusal).message
+        == "Couldn’t add the images. \(folder.path("cut.png")) is cut short: it does not end with its format's end marker. No round was added.")
+    #expect(WindowNews.notPut(refusal).offers == [] && app.routing.addAgain(on: window) == [])
+    #expect(try fileBytes("\(a.filePath)/board.json") == before && listing("\(a.filePath)/images").count == 3)
+}
+
+@Test("Paste takes the files copied, in order and never the picture that comes with them, or else one image, as PNG before TIFF before any other, and nothing of text and addresses alone or of a clipboard that changes while it is read. It is the board's only with the keyboard on the board itself, nothing over it and no press under way")
+func pasteTakesFilesOrOneImage() throws {
+    let url = OfferedItem.url(URL(filePath: "/work/a.png")), other = OfferedItem.url(URL(filePath: "/work/b.png"))
+    /// Reads a clipboard of `types` that changed `changes` times by each look at that, and tells which bytes were asked for.
+    func read(_ types: [String], changes: [Int] = [4, 4], bytes: Data? = Data("image".utf8)) -> (Result<Clipping?, PasteRefusal>, asked: [String]) {
+        var asked: [String] = [], left = changes
+        let reader = ClipboardReader(changeCount: { left.removeFirst() }, types: { types }, files: { [url, other] }, bytes: {
+            asked.append($0)
+            return bytes
+        })
+        let isOffered = reader.hasOffer
+        let result = Result { () throws(PasteRefusal) in try reader.read() }
+        if case .success(let clipping) = result { #expect(isOffered == (clipping != nil), "\(types)") }
+        return (result, asked)
+    }
+
+    let finder = ["public.file-url", "public.utf8-plain-text", "public.png", "public.tiff", "public.file-url"]
+    #expect(read(finder) == (.success(.files([url, other])), []))
+    #expect(read(["public.png", "public.url", "public.file-url"]) == (.success(.files([url, other])), []))
+    let image = Clipping.image(Data("image".utf8))
+    #expect(read(["public.html", "public.url", "public.tiff", "public.png"]) == (.success(image), ["public.png"]))
+    #expect(read(["public.jpeg", "public.utf8-plain-text", "public.tiff"]) == (.success(image), ["public.tiff"]))
+    #expect(read(["public.url", "com.compuserve.gif", "public.jpeg"]) == (.success(image), ["com.compuserve.gif"]))
+    for nothing in [[], ["public.utf8-plain-text", "public.rtf"], ["public.url", "public.html"], ["com.adobe.pdf"], ["com.apple.pasteboard.promised-file-url"]] {
+        #expect(read(nothing) == (.success(nil), []), "\(nothing)")
+    }
+    #expect(read(["public.tiff"], changes: [4, 5]).0 == .failure(.clipboardChanged))
+    #expect(read(finder, changes: [4, 5]).0 == .failure(.clipboardChanged))
+    #expect(read(["public.tiff"], bytes: nil).0 == .failure(.noBytes))
+
+    func paste(_ holder: BoardFocus.Holder, isCovered: Bool = false, on selection: BoardSelection = BoardSelection()) -> BoardAction? {
+        BoardFocus(holder: holder, isCovered: isCovered, isRowOpen: false).action(for: .paste, on: selection)
+    }
+    #expect(paste(.canvas) == .paste)
+    #expect([.text, .other, .chip(.generate())].map { paste($0) } == [nil, nil, nil])
+    #expect(paste(.canvas, isCovered: true) == nil)
+}
+
+@Test("Images dropped on a window are not given up for others dropped there before they were looked up: a saved board gets them and says of the others that it is still adding, and from the blank board each drop starts a board of its own")
+func laterDropLeavesTheOneBefore() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let board = fixture.url("A.tack")
+    let (window, _) = try #require(app.run(app.routing.request(board)).openedBoard)
+    _ = try app.read(window)
+    let folder = try folderID(of: board.filePath)
+    func drop(_ name: String, on window: WindowID) -> [AppEffect] {
+        app.routing.drop([.url(fixture.url(name))], on: window, showing: .initial, in: folder)
+    }
+    let (first, second) = (drop("a.png", on: window), drop("b.png", on: window))
+    let adding = app.lookUp(first)
+    #expect(app.lookUp(second) == [.window(.say(.busy(.adding), on: window))])
+    _ = app.run(adding)
+    let saved = try readSnapshot(board.filePath).board
+    let images = try saved.rounds.flatMap(\.panels).map { try fileBytes("\(board.filePath)/\($0.image.path)") }
+    #expect(images == [try fileBytes(fixture.folder.path("a.png"))])
+
+    let blankBoard = try #require(app.run(app.routing.newBoard(minimized: [])).shownBlankBoard)
+    let (third, fourth) = (drop("a.png", on: blankBoard), drop("b.png", on: blankBoard))
+    let drafts = try [third, fourth].map { try #require(app.run($0).openedDraft).draft }
+    let started = try drafts.map { draft in
+        let path = fixture.boardURL(draft).filePath
+        return try readSnapshot(path).board.rounds.flatMap(\.panels).map { try fileBytes("\(path)/\($0.image.path)") }
+    }
+    #expect(started == [[try fileBytes(fixture.folder.path("a.png"))], [try fileBytes(fixture.folder.path("b.png"))]])
+}
+
+@Test("Images dropped on a saved board while a name is being written there are added after it, and a close waits for them; others dropped before that are not taken. A quit waits for images being added, takes none after it was asked for, and is answered no when they are refused")
+func imagesOnASavedBoardAreNotLost() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let a = fixture.url("A.tack")
+    let (window, _) = try #require(app.run(app.routing.request(a)).openedBoard)
+    _ = try app.read(window)
+    let shown = try folderID(of: a.filePath)
+    func drop(_ name: String) -> [AppEffect] {
+        app.lookUp(app.routing.drop([.url(fixture.url(name))], on: window, showing: .initial, in: shown))
+    }
+    func images() throws -> [Data] {
+        try readSnapshot(a.filePath).board.rounds.flatMap(\.panels).map { try fileBytes("\(a.filePath)/\($0.image.path)") }
+    }
+    func bytes(_ names: String...) throws -> [Data] { try names.map { try fileBytes(fixture.folder.path($0)) } }
+
+    func edits() -> [Bool] { [app.routing.editsBoard(in: window), app.routing.namesSheets(in: window)] }
+
+    let naming = try app.rename(in: window, to: "Front")
+    #expect(edits() == [true, false])
+    #expect(drop("a.png") == [])
+    #expect(edits() == [false, false])
+    #expect(drop("b.png") == [.window(.say(.busy(.adding), on: window))])
+    #expect(app.routing.close(window) == .later([]))
+    let done = app.run(naming)
+    #expect(done.last == .closeAgain(window) && done.filter { $0 == .closeAgain(window) }.count == 1)
+    #expect(try sheetNames(a.filePath) == ["Front"] && images() == bytes("a.png"))
+    #expect(edits() == [true, true])
+
+    let adding = drop("b.png")
+    #expect(drop("c.png") == [.window(.say(.busy(.adding), on: window))])
+    #expect(app.routing.requestQuit() == .later([]))
+    #expect(drop("c.png") == [.window(.say(.notPut(.quitting), on: window))])
+    #expect(WindowNews.notPut(.quitting).message == "Couldn’t add the images. Tack is about to quit. No round was added.")
+    #expect(app.run(adding).last == .replyToQuit(true))
+    #expect(try images() == bytes("a.png", "b.png"))
+
+    let next = try AppDriver(fixture)
+    let (other, _) = try #require(next.run(next.routing.request(a)).openedBoard)
+    try Data("text".utf8).write(to: fixture.url("notes.png"))
+    let refused = next.lookUp(next.routing.drop([.url(fixture.url("notes.png"))], on: other, showing: .initial, in: shown))
+    #expect(next.routing.requestQuit() == .later([]))
+    #expect(next.run(refused).last == .replyToQuit(false))
+    #expect(try images() == bytes("a.png", "b.png"))
+}
+
+@Test("An image pasted on a saved board is one round, with no label, of the sheet shown then. Until it is on the board a close waits and nothing else is pasted, dropped or edited in the window; then no file of it is left outside the board. One that is refused leaves the board as it was, and the window says why")
+func imagePastedOnASavedBoard() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let a = fixture.url("A.tack")
+    let (window, _) = try #require(app.run(app.routing.request(a)).openedBoard)
+    _ = try app.read(window)
+    let shown = try folderID(of: a.filePath)
+    let pixels: [[UInt8]] = [[200, 40, 20, 255], [0, 0, 0, 0]]
+    func paste(_ pixels: [[UInt8]]) throws -> [AppEffect] {
+        let copied = Clipping.image(try encoded([image(pixels, width: pixels.count)], as: .tiff))
+        return app.routing.paste(copied, on: window, showing: .initial, in: shown)
+    }
+    func starts() -> [Bool] { [app.routing.startsPaste(on: window), app.routing.editsBoard(in: window)] }
+
+    #expect(starts() == [true, true])
+    let pasting = try paste(pixels)
+    #expect(pasting.count == 1 && starts() == [false, false])
+    #expect(try paste(pixels) == [])
+    #expect(app.lookUp(app.routing.drop([.url(fixture.url("b.png"))], on: window, showing: .initial, in: shown))
+        == [.window(.say(.busy(.adding), on: window))])
+    #expect(app.routing.close(window) == .later([]))
+    let done = app.run(pasting)
+    let board = try readSnapshot(a.filePath).board
+    #expect(board.revision == Revision(1) && board.rounds.map { $0.panels.map(\.label) } == [[nil]])
+    let round = try #require(board.rounds.first), pieces = try #require(SheetPieces(round: round.id, on: board))
+    #expect(try decoded(fileBytes("\(a.filePath)/\(round.panels[0].image.path)")).pixels == pixels)
+    #expect(done == [.added(.added(pieces, [], failure: nil), in: shown, on: window), .window(.say(.added([]), on: window)), .closeAgain(window)])
+    #expect(app.pastedFilesStay == [false])
+    #expect(starts() == [true, true])
+
+    let refusal = PasteRefusal.image(.tooLarge(width: 16385, height: 1))
+    #expect(app.run(try paste([[UInt8]](repeating: pixels[0], count: 16385))) == [.window(.say(.notPasted(refusal), on: window))])
+    #expect(WindowNews.notPasted(refusal).message == "Couldn’t paste. The image is 16385x1 px; each side must be at most 16384 px.")
+    #expect(try readSnapshot(a.filePath).board == board)
+    #expect(app.pastedFiles.count == 1 && starts() == [true, true])
+}
+
+@Test("Nothing on a board is put elsewhere while anything else asked for in its window is at work: a name being written, images being looked up or added, or a copy, of a saved and of a temporary board. A PNG being written, and work in another window, do not stop it")
+func boardIsArrangedOnlyAtRest() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let (saved, _) = try #require(app.run(app.routing.request(fixture.url("A.tack"))).openedBoard)
+    let (temporary, _, _) = try #require(app.run(app.routing.pick([.url(fixture.url("a.png"))], from: nil)).openedDraft)
+    for window in [saved, temporary] { _ = try app.read(window) }
+    let both = [saved, temporary]
+    /// Which of the two arrange their board while `effects` are to be done, and once they are.
+    func arranges(_ effects: [AppEffect]) -> [[Bool]] {
+        let meanwhile = both.map { app.routing.arrangesBoard(in: $0) }
+        _ = app.run(effects)
+        return [meanwhile, both.map { app.routing.arrangesBoard(in: $0) }]
+    }
+    let (first, second) = ([[false, true], [true, true]], [[true, false], [true, true]])
+    #expect(arranges([]) == [[true, true], [true, true]])
+    #expect(arranges(try app.rename(in: saved, to: "Front")) == first)
+    #expect(arranges(try app.rename(in: temporary, to: "Front")) == second)
+    let dropped = [OfferedItem.url(fixture.url("b.png"))]
+    #expect(arranges(app.routing.drop(dropped, on: temporary, showing: .initial, in: nil)) == second)
+    #expect(arranges(app.lookUp(app.routing.drop(dropped, on: temporary, showing: .initial, in: nil))) == second)
+    #expect(arranges(app.routing.copy(saved, to: fixture.url("C.tack"))) == first)
+    #expect(arranges(app.routing.copy(temporary, to: fixture.url("D.tack"))) == second)
+    #expect(arranges(app.routing.picture(of: saved, for: .export(to: fixture.url("A.png")))) == [[true, true], [true, true]])
+}
+
+@Test("A quit asked for while an image pasted on the blank board is made ready waits, and asks about the temporary board made of it. While one is made ready for a temporary board, images that could not be added there before are not added again")
+func quitWaitsForAnImagePasted() throws {
+    let fixture = try HeldDraftsFixture()
+    let app = try AppDriver(fixture)
+    let blankBoard = try app.launch()
+    let copied = Clipping.image(try encoded([image([[200, 40, 20, 255]], width: 1)], as: .png))
+    let pasting = app.routing.paste(copied, on: blankBoard, showing: nil, in: nil)
+    #expect(app.routing.requestQuit() == .later([]))
+    let done = app.run(pasting)
+    let (window, draft, _) = try #require(done.openedDraft)
+    guard case .ask(let question, on: window, after: nil)? = done.last else { preconditionFailure("\(done) asks nothing about \(window)") }
+    #expect(try fixture.board(draft).rounds.map(\.panels.count) == [1])
+    #expect(app.run(app.routing.answer(.cancel, to: question)) == [.replyToQuit(false)])
+    app.routing.quitReplied()
+
+    try Data("text".utf8).write(to: fixture.url("late.png"))
+    let failure = DraftStoreError.tack(.notAnImage(path: fixture.folder.path("late.png")))
+    #expect(app.run(app.routing.drop([.url(fixture.url("late.png"))], on: window, showing: .initial))
+        == [.window(.say(.notAdded(failure, .notCommitted), on: window))])
+    try writeImage(fixture.folder.path("late.png"), width: 3, height: 2, shade: 9)
+    let next = app.routing.paste(copied, on: window, showing: .initial, in: nil)
+    #expect(app.routing.addAgain(on: window) == [.window(.say(.busy(.adding), on: window))])
+    _ = app.run(next)
+    #expect(try fixture.board(draft).rounds.map(\.panels.count) == [1, 1])
+}
+
+extension AppRouting {
+    /// A PNG of a board with one sheet.
+    fileprivate mutating func picture(of window: WindowID, for use: BoardPicture.Use) -> [AppEffect] {
+        // A window with no board makes no PNG, whichever folder is named.
+        let folder = try! folderID(of: board(in: window)?.filePath ?? "/")
+        return picture(of: window, showing: PicturedSheet(id: .initial, name: nil, folderID: folder), for: use)
+    }
+}
+
+/// The folder at `path`.
+private func folderID(of path: String) throws -> FileID {
+    var info = stat()
+    try #require(stat(path, &info) == 0)
+    return FileID(info)
+}
+
+/// The width and height of the PNG at `url`, in pixels.
+private func pixelSize(of url: URL) throws -> [Int] {
+    let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    return [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight].compactMap { properties[$0] as? Int }
+}
+
+@Test("A PNG's name is its board's, then its sheet's when the board has several, with no character a file name cannot have, and at most 255 bytes long", arguments: [
+    ("Work.tack", nil, "Work.png"),
+    ("Work.tack", "Step 2", "Work Step 2.png"),
+    ("Work.tack", "Before/after: 1", "Work Before-after- 1.png"),
+    ("9:41.tack", nil, "9-41.png"),
+    // An accent joins the sign before it into one character, which still holds the sign.
+    ("9:\u{301}41.tack", "A/\u{301}B", "9-\u{301}41 A-\u{301}B.png"),
+    // "Work " and ".png" are 9 bytes, and each é is 2.
+    ("Work.tack", String(repeating: "\u{E9}", count: 200), "Work \(String(repeating: "\u{E9}", count: 123)).png"),
+])
+func pictureNames(board: String, sheet: String?, expected: String) throws {
+    let pictured = PicturedSheet(id: .initial, name: try sheet.map { try #require(SheetName($0)) }, folderID: try folderID(of: "/"))
+    #expect(BoardPicture.name(of: pictured, on: URL(filePath: "/Boards/\(board)")) == expected)
+}
+
+@Test("A PNG that could not be made is said in the words of what was asked, Share… or Export…, on the window it was asked from, or in a window of its own while a save of the temporary board is about to replace that one")
 func saysWhyNoPicture() throws {
     let fixture = try HeldDraftsFixture()
     let app = try AppDriver(fixture)
@@ -2605,6 +3130,23 @@ func saysWhyNoPicture() throws {
 
     let export = app.run(app.routing.picture(of: window, for: .export(to: taken)))
     #expect(export == [.window(.say(.notExported(reason: "\(taken.filePath) already exists"), on: window))])
+
+    let replacement = try #require(PNGReplacement(at: taken))
+    let confirmed = app.routing.picture(of: window, for: .export(to: taken, replacing: replacement))
+    #expect(app.run(confirmed) == [])
+
+    // Another board stands at the board's path by the time the PNG is made: nothing of it is in one.
+    let place = app.routing.board(in: window)
+    let board = try #require(place), aside = fixture.url("aside.tack")
+    let asked = PicturedSheet(id: .initial, name: nil, folderID: try folderID(of: board.filePath))
+    try FileManager.default.moveItem(at: board, to: aside)
+    try FileManager.default.copyItem(at: aside, to: board)
+    let other = fixture.url("other.png")
+    #expect(app.run(app.routing.picture(of: window, showing: asked, for: .export(to: other)))
+        == [.window(.say(.notExported(reason: "no board at \(board.filePath)"), on: window))])
+    #expect(!FileManager.default.fileExists(atPath: other.filePath))
+    try FileManager.default.removeItem(at: board)
+    try FileManager.default.moveItem(at: aside, to: board)
 
     // Saved while the PNG is written, which ends first.
     let exporting = app.routing.picture(of: window, for: .export(to: taken))
@@ -2662,17 +3204,17 @@ func moveQueuesOpenAndRetriesOnlyDestination() throws {
     try #require(shown.count == 2)
     #expect(after == [
         handoff[0],
-        .window(.openBoard(windowA, path: a.filePath, watch: watchA, frameOf: nil, key: false)),
+        .window(.openBoard(windowA, path: a.filePath, watch: watchA, screenOf: nil, key: false)),
         .window(.watchAgain(windowS, shown[0])), .window(.orderFront(windowS, key: false)),
         .window(.watchAgain(windowS, shown[1])), .window(.orderFront(windowS, key: false)),
-        .window(.openDraft(windowE, e, path: fixture.boardURL(e).filePath, watch: watchE, frameOf: nil, key: true)),
+        .window(.openDraft(windowE, e, path: fixture.boardURL(e).filePath, watch: watchE, screenOf: nil, key: true)),
     ])
 
     // What was looked up before the save leads to the saved board too, and images dropped on the
-    // temporary board are refused on the saved board's window.
+    // temporary board before its window showed a sheet are refused on the saved board's window.
     let again = app.run(app.routing.resolved(lateURL.request, lateURL.resolution, active: true))
     #expect(again.watchedAgain(windowS, key: false) != nil)
-    #expect(app.run(app.routing.resolved(lateDrop.request, lateDrop.resolution, active: true)) == [.window(.refuse(.savedReadOnly, on: windowS))])
+    #expect(app.run(app.routing.resolved(lateDrop.request, lateDrop.resolution, active: true)) == [.window(.refuse(.noSheetShown, on: windowS))])
 
     // One window shows S, and nothing of D counts.
     #expect(try app.read(windowS) == [.window(.noteRecent(s))])
@@ -2955,7 +3497,7 @@ func recoveryRescansBeforeReopen() throws {
     #expect(app.routing.choose(.reopen, for: entry, active: true) == [])
     let reopened = app.run(reopening)
     let (window, _, watch) = try #require(reopened.openedDraft)
-    #expect(reopened == [.window(.openDraft(window, d, path: fixture.boardURL(d).filePath, watch: watch, frameOf: nil, key: true))])
+    #expect(reopened == [.window(.openDraft(window, d, path: fixture.boardURL(d).filePath, watch: watch, screenOf: nil, key: true))])
     #expect(app.routing.drafts.held == [d])
     #expect(app.routing.recovery == RecoveryList(entries: [], message: nil))
     #expect(try app.read(window) == [.window(.close(blankBoard))])
@@ -3231,13 +3773,13 @@ func blankBoardCommandsKeepTheirOrigin() throws {
     #expect(app.run(older) == [])
     let opened = app.run(newer)
     let (windowB, watchB) = try #require(opened.openedBoard)
-    #expect(opened == [.window(.openBoard(windowB, path: b.filePath, watch: watchB, frameOf: blankBoard, key: true))])
+    #expect(opened == [.window(.openBoard(windowB, path: b.filePath, watch: watchB, screenOf: blankBoard, key: true))])
     #expect(try app.read(windowB) == [.window(.close(blankBoard)), .window(.noteRecent(b))])
     #expect(try app.read(windowB) == [])
     #expect(app.routing.windows == [problem, windowB])
     let retried = app.run(app.routing.pickRecent(a, from: nil))
     let (windowA, watchA) = try #require(retried.openedBoard)
-    #expect(retried == [.window(.openBoard(windowA, path: a.filePath, watch: watchA, frameOf: nil, key: true))])
+    #expect(retried == [.window(.openBoard(windowA, path: a.filePath, watch: watchA, screenOf: nil, key: true))])
     #expect(app.run(app.routing.pickRecent(a, from: nil)).watchedAgain(windowA, key: true) != nil)
     #expect(try fileBytes(a.appending(path: "board.json").filePath) == bytes)
     #expect(app.routing.drafts.held == [])

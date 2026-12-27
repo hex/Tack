@@ -440,7 +440,7 @@ struct Analysis {
             "limitations": .array(allLimitations.map { .string($0.description) }),
             "unavailable": .array([
                 .string("mark rebuild duration: the app logs no signpost for it"),
-                .string("mark upload counts: the bench log counts the uploads of every texture together"),
+                .string("mark upload counts: the bench log leaves out mark uploads"),
             ] + costs.keys.sorted().filter { costs[$0]!.unpaired }.map { name in
                 .string("\(name) costs: a signpost end, begin or kind that pairs with no one interval")
             }),

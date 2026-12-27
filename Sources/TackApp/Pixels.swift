@@ -52,18 +52,25 @@ extension StagedPixels: PixelBuffer {
     }
 }
 
-/// Decodes the first frame of the image at `path`, reduced so its longest side is `longestSide` pixels
-/// when one is given and otherwise at `size`, the size board.json gives it, converted from its embedded
-/// colour profile to sRGB and flattened onto the canvas colour. Fails as `openImage` does.
-func decodeImage(
-    atPath path: String, size: PixelSize, longestSide: Int?, device: any MTLDevice
-) -> Result<StagedPixels, TackError> {
-    let opened = if let longestSide {
-        openImage(atPath: path, longestSide: longestSide)
-    } else {
-        openImage(atPath: path, size: size)
+/// Opens the first frame of the image at `path`, whose size board.json gives as `size`, or `crop` of it cut out before anything
+/// is filtered, reduced so its longest side is `longestSide` pixels when one is given. Fails as TackCore's `openImage` does.
+func openPicture(
+    atPath path: String, size: PixelSize, crop: PictureTransform.Crop?, longestSide: Int?
+) -> Result<CGImage, TackError> {
+    guard let crop else {
+        return if let longestSide { openImage(atPath: path, longestSide: longestSide) } else { openImage(atPath: path, size: size) }
     }
-    return opened.map { image in
+    return openImage(atPath: path, size: size).flatMap { original in
+        let pixels = CropPixels.level(of: original, crop: crop, longestSide: longestSide ?? max(crop.width, crop.height))
+        return pixels.map(Result.success) ?? .failure(.notAnImage(path: path))
+    }
+}
+
+/// Decodes what `openPicture` opens, converted from its embedded colour profile to sRGB and flattened onto the canvas colour.
+func decodeImage(
+    atPath path: String, size: PixelSize, crop: PictureTransform.Crop?, longestSide: Int?, device: any MTLDevice
+) -> Result<StagedPixels, TackError> {
+    openPicture(atPath: path, size: size, crop: crop, longestSide: longestSide).map { image in
         let staged = stagingBuffer(width: image.width, height: image.height, format: .color, device: device)
         flattenOntoCanvas(image, into: staged.bytes)
         return staged

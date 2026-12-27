@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import TackCore
+@testable import TackCore
 import TackViewer
 import Testing
 
@@ -30,7 +30,7 @@ private func make(_ keys: [TextureKey], from snapshot: BoardSnapshot, into ledge
 
 /// Opens `image` from `snapshot`'s folder at the size its board gives it.
 private func open(_ image: ImageRef, in snapshot: BoardSnapshot) -> Result<CGImage, TackError> {
-    guard let placement = BoardLayout(board: snapshot.board).placements.first(where: { $0.panel.image == image }) else {
+    guard let placement = BoardLayout(rounds: snapshot.board.rounds).placements.first(where: { $0.panel.image == image }) else {
         preconditionFailure("\(image) is not on the board")
     }
     return openImage(atPath: snapshot.folder.path(of: image), size: placement.panel.size)
@@ -54,7 +54,7 @@ func failedImageLoadsFromARebuiltBoard() throws {
     // The window opens the board after a's stored file is lost: a fails, b loads.
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let old = try #require(status.shown)
-    let oldPlacements = BoardLayout(board: old.board).placements
+    let oldPlacements = BoardLayout(rounds: old.board.rounds).placements
     let a = oldPlacements[0].panel.image
     let b = oldPlacements[1].panel.image
     try FileManager.default.removeItem(atPath: old.folder.path(of: a))
@@ -71,7 +71,7 @@ func failedImageLoadsFromARebuiltBoard() throws {
     #expect(try tack("add", "f.tack", "a.png", "b.png", in: folder).status == 0)
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let rebuilt = try #require(status.shown)
-    let rebuiltPlacements = BoardLayout(board: rebuilt.board).placements
+    let rebuiltPlacements = BoardLayout(rounds: rebuilt.board.rounds).placements
     #expect(rebuiltPlacements.map(\.panel.image) == [a, b])
 
     // Only a is read again, from the new folder; b's texture stays.
@@ -95,8 +95,8 @@ func loadingImageMovesToARebuiltBoard() throws {
 
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let old = try #require(status.shown)
-    let a = BoardLayout(board: old.board).placements[0].panel.image
-    #expect(ledger.want(BoardLayout(board: old.board).placements, from: old.folderID) == [.image(a)])
+    let a = BoardLayout(rounds: old.board.rounds).placements[0].panel.image
+    #expect(ledger.want(BoardLayout(rounds: old.board.rounds).placements, from: old.folderID) == [.image(a)])
 
     // The rebuild removes the folder, and the reading opens the image before the folder is made again.
     try FileManager.default.removeItem(atPath: board)
@@ -110,7 +110,7 @@ func loadingImageMovesToARebuiltBoard() throws {
     #expect(try tack("add", "l.tack", "a.png", in: folder).status == 0)
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let rebuilt = try #require(status.shown)
-    let reopening = ledger.want(BoardLayout(board: rebuilt.board).placements, from: rebuilt.folderID)
+    let reopening = ledger.want(BoardLayout(rounds: rebuilt.board.rounds).placements, from: rebuilt.folderID)
     #expect(reopening == [.image(a)])
 
     // That reading's failure reaches the window only after `tack open`. It changes nothing.
@@ -137,7 +137,7 @@ func sameFolderKeepsFailedAndLoadingImages() throws {
     // The window opens the board after a's stored file is lost: a fails, b is still being read.
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let opened = try #require(status.shown)
-    let placements = BoardLayout(board: opened.board).placements
+    let placements = BoardLayout(rounds: opened.board.rounds).placements
     let a = placements[0].panel.image
     let b = placements[1].panel.image
     try FileManager.default.removeItem(atPath: opened.folder.path(of: a))
@@ -152,7 +152,7 @@ func sameFolderKeepsFailedAndLoadingImages() throws {
     #expect(status.apply(try reading(of: board)) == .board(fit: false))
     let added = try #require(status.shown)
     #expect(added.folderID == opened.folderID)
-    #expect(ledger.want(BoardLayout(board: added.board).placements, from: added.folderID) == [])
+    #expect(ledger.want(BoardLayout(rounds: added.board.rounds).placements, from: added.folderID) == [])
     #expect(ledger.failures.map(\.error) == [failure])
 
     // The reading of b started before the add is the one the window takes.
@@ -173,7 +173,7 @@ func droppedImageLeavesNoUpload() throws {
     var ledger = Ledger { handedBack.append($0) }
     #expect(status.apply(try reading(of: folder.path("u.tack"))) == .board(fit: true))
     let shown = try #require(status.shown)
-    let placements = BoardLayout(board: shown.board).placements
+    let placements = BoardLayout(rounds: shown.board.rounds).placements
     let a = placements[0].panel.image
     let b = placements[1].panel.image
 
@@ -205,7 +205,7 @@ func madePixelsMoveToARebuiltBoard() throws {
     // a is made, and no frame has uploaded it yet: the board is still moving.
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let old = try #require(status.shown)
-    let placements = BoardLayout(board: old.board).placements
+    let placements = BoardLayout(rounds: old.board.rounds).placements
     let a = placements[0].panel.image
     #expect(ledger.want(placements, from: old.folderID) == [.image(a)])
     let taken = ledger.made(.image(a), from: old.folderID, open(a, in: old))
@@ -217,7 +217,7 @@ func madePixelsMoveToARebuiltBoard() throws {
     #expect(try tack("add", "m.tack", "a.png", in: folder).status == 0)
     #expect(status.apply(try reading(of: board)) == .board(fit: true))
     let rebuilt = try #require(status.shown)
-    #expect(ledger.want(BoardLayout(board: rebuilt.board).placements, from: rebuilt.folderID) == [])
+    #expect(ledger.want(BoardLayout(rounds: rebuilt.board.rounds).placements, from: rebuilt.folderID) == [])
     let secondReading = try open(a, in: rebuilt).get()
     let again = ledger.made(.image(a), from: rebuilt.folderID, .success(secondReading))
     #expect(!again)
@@ -237,7 +237,7 @@ func closedLedgerKeepsNoPixels() throws {
     var ledger = Ledger { handedBack.append($0) }
     #expect(status.apply(try reading(of: folder.path("c.tack"))) == .board(fit: true))
     let shown = try #require(status.shown)
-    let placements = BoardLayout(board: shown.board).placements
+    let placements = BoardLayout(rounds: shown.board.rounds).placements
     let a = placements[0].panel.image
     let b = placements[1].panel.image
     #expect(ledger.want(placements, from: shown.folderID) == [.image(a), .image(b)])
@@ -265,7 +265,7 @@ func textureOfAFailedFrameFails() throws {
     var ledger = Ledger()
     #expect(status.apply(try reading(of: folder.path("f.tack"))) == .board(fit: true))
     let shown = try #require(status.shown)
-    let placements = BoardLayout(board: shown.board).placements
+    let placements = BoardLayout(rounds: shown.board.rounds).placements
     let a = placements[0].panel.image
     let opening = ledger.want(placements, from: shown.folderID)
     #expect(opening == [.image(a)])
@@ -295,7 +295,7 @@ func respelledLabelIsMadeAgain() throws {
     func placement(labelled label: String) throws -> BoardLayout.Placement {
         let labelled = Panel(id: panel.id, label: label, image: panel.image, size: panel.size)
         let row = try #require(Round(id: round.id, columns: round.columns, panels: [labelled]))
-        return try #require(BoardLayout(board: Board.empty.appending(row)).placements.first)
+        return try #require(BoardLayout(rounds: [row]).placements.first)
     }
     /// The UTF-8 bytes of each label texture in `keys`.
     func labelBytes(_ keys: [TextureKey]) -> [[UInt8]] {
@@ -328,4 +328,78 @@ func respelledLabelIsMadeAgain() throws {
     #expect(respelled == [.label(text: "e\u{301}", width: 100, height: 48)])
     let before = ledger.state(of: composedKey)
     #expect(before == nil)
+}
+
+@Test("The label of a picture shown wider than a texture can be is made as wide as one can be, and its band stays as wide as the picture")
+func labelOfWidestBand() throws {
+    let image = ImageRef(digest: ImageDigest(rawValue: String(repeating: "a", count: 64))!, fileExtension: "png")!
+    func placement(width: Int, scale: Double) throws -> BoardLayout.Placement {
+        let size = PixelSize(width: width, height: 20)!
+        let panel = Panel(id: .generate(), label: "A", image: image, size: size, transform: try PictureTransform(source: size, scale: scale))
+        let row = try #require(Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel]))
+        return try #require(BoardLayout(rounds: [row]).placements.first)
+    }
+    let widest = try placement(width: 16384, scale: 1), wider = try placement(width: 3277, scale: 5)
+    #expect(widest.labelKey == .label(text: "A", width: 16384, height: 200) && wider.labelKey == .label(text: "A", width: 16384, height: 200))
+    #expect(widest.labelFrame.size.width == 16384 && wider.labelFrame.size.width == 16385)
+}
+
+@Test("Of the labels of the same words the one with room for the most of them stands in for others, whichever was made last, and none that failed")
+func labelOfSeveralBands() throws {
+    let image = ImageRef(digest: ImageDigest(rawValue: String(repeating: "a", count: 64))!, fileExtension: "png")!
+    let folder = FileID(device: 1, inode: 1)
+    /// The pictures of a round, a twelfth of the widest of which is how high their bands are.
+    func placements(_ widths: Int...) throws -> [BoardLayout.Placement] {
+        let panels = widths.map { Panel(id: .generate(), label: "North", image: image, size: PixelSize(width: $0, height: 100)!) }
+        return Array(BoardLayout(rounds: [try #require(Round(id: .generate(), columns: ColumnCount(2)!, panels: panels))]).placements)
+    }
+    let both = try placements(600, 1), wider = try placements(900)
+    let error = TackError.uploadFailed(texture: "label", reason: "the GPU failed")
+    for order in [[0, 1], [1, 0]] {
+        var ledger = TextureLedger<Int, Int>()
+        _ = ledger.want(both, from: folder)
+        for picture in order {
+            let key = try #require(both[picture].labelKey)
+            _ = ledger.made(key, from: folder, .success(picture))
+            for (key, pixels) in ledger.takeUploads(limit: .max) { ledger.ready(key, pixels) }
+        }
+        func label() -> [Double]? { ledger.label(of: wider[0]).map { [Double($0.texture), $0.scale, $0.isItsOwn ? 1 : 0] } }
+        #expect(label() == [0, 1.5, 0])
+        _ = ledger.want(wider, from: folder)
+        #expect(label() == [0, 1.5, 0])
+        // The GPU says so of a frame only once it is done with that.
+        let isFailed = ledger.uploadFailed(try #require(both[0].labelKey), error)
+        #expect(!isFailed && label() == nil && ledger.failures.isEmpty)
+    }
+}
+
+@Test("Until the label of a picture is made for the band it has now, the last one of the same words is drawn at its size, and none of other words")
+func labelOfAnotherBand() throws {
+    let image = ImageRef(digest: ImageDigest(rawValue: String(repeating: "a", count: 64))!, fileExtension: "png")!
+    let folder = FileID(device: 1, inode: 1), id = PanelID.generate()
+    /// The one picture of a sheet. Its band is a twelfth as high as the picture is wide.
+    func placement(_ label: String, width: Int) throws -> BoardLayout.Placement {
+        let panel = Panel(id: id, label: label, image: image, size: PixelSize(width: width, height: 100)!)
+        let row = try #require(Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel]))
+        return try #require(BoardLayout(rounds: [row]).placements.first)
+    }
+    let wide = try placement("A", width: 1200), narrow = try placement("A", width: 600), renamed = try placement("B", width: 600)
+    var ledger = TextureLedger<Int, Int>()
+    func make(_ keys: [TextureKey], as texture: Int) {
+        for key in keys { _ = ledger.made(key, from: folder, .success(texture)) }
+        for (key, pixels) in ledger.takeUploads(limit: .max) { ledger.ready(key, pixels) }
+    }
+    func label(_ placement: BoardLayout.Placement) -> [Double]? {
+        ledger.label(of: placement).map { [Double($0.texture), $0.scale, $0.isItsOwn ? 1 : 0] }
+    }
+    #expect(label(wide) == nil)
+    make(ledger.want([wide], from: folder), as: 1)
+    #expect(label(wide) == [1, 1, 1] && label(narrow) == [1, 0.5, 0] && label(renamed) == nil)
+    let missing = ledger.want([narrow], from: folder)
+    #expect(label(narrow) == [1, 0.5, 0])
+    make(missing, as: 2)
+    #expect(label(narrow) == [2, 1, 1] && label(wide) == [2, 2, 0])
+    // Nothing is called A any more.
+    _ = ledger.want([renamed], from: folder)
+    #expect(label(narrow) == nil)
 }

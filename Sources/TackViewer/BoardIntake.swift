@@ -76,6 +76,9 @@ public enum DropIntent: Equatable, Sendable {
     case startDraft([ImportRequest])
     /// Add these images to the temporary board as one round, one row in this order.
     case addRound(to: DraftID, [ImportRequest])
+    /// Add these images to the saved board of the window as one round, one row in this order: to the sheet the window
+    /// showed when they were dropped on it.
+    case addToBoard([ImportRequest])
     case refused(DropRefusal)
 }
 
@@ -96,8 +99,8 @@ public enum DropRefusal: Equatable, Sendable {
     case lookup(path: String, errno: Int32)
     /// The lone board cannot be opened, for the reason BoardFolder gives, which names its real path.
     case board(TackError)
-    /// Images dropped on a saved board, which takes no images: a temporary board does.
-    case savedReadOnly
+    /// Images dropped on the window of a saved board that showed no sheet then, for them to go to.
+    case noSheetShown
     /// A board at `path`, links resolved, inside the store of temporary boards but not where the
     /// store puts one: no temporary board it holds, and never shown as a saved board.
     case notATemporaryBoard(path: String)
@@ -155,7 +158,7 @@ public enum BoardIntake {
         switch target {
         case .blankBoard: return .startDraft(requests)
         case .draft(let id): return .addRound(to: id, requests)
-        case .savedBoard: return .refused(.savedReadOnly)
+        case .savedBoard: return .addToBoard(requests)
         }
     }
 }

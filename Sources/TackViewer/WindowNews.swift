@@ -31,10 +31,42 @@ public enum WindowNews: Equatable, Sendable {
     case folderNotChecked(destination: URL, DraftStoreError)
     /// The app waits to quit: no copy starts.
     case quitting
-    /// Export as PNG… made no PNG of the board, for this reason.
+    /// Export… or Export Selection… made no PNG of the board, for this reason.
     case notExported(reason: String)
     /// Share… shared no PNG of the board, for this reason.
     case notShared(reason: String)
+    /// A sheet was made or renamed by hand, which its tab shows.
+    case sheetChanged
+    /// The plus beside the tabs made no sheet, for this reason.
+    case sheetNotMade(SheetRefusal)
+    /// The sheet of this name was not given the one typed for it, for this reason.
+    case notRenamed(SheetName, to: String, SheetRefusal)
+    /// What is on a sheet was edited by hand, which the board shows.
+    case edited
+    /// A label typed holds a line break or a control character.
+    case labelNotOneLine
+    /// The words typed over an Open comment are blank.
+    case commentBlank
+    /// The words typed for a comment have so many bytes more than one holds.
+    case commentTooLong(by: Int)
+    /// The picture of a comment typed has no pixel like the one typed for its pin.
+    case notAPixel(PinEntry.Failure)
+    /// A press missed the picture the person is to point at for the pin of a comment, which says what to do.
+    case pinMissed(String)
+    /// A press or a drag with a drawing tool made no mark, which says why or what to do.
+    case notDrawn(String)
+    /// This edit was not made, or may not have been, for this reason.
+    case notEdited(BoardEdit, EditRefusal)
+    /// The Open comments were not sent, or may have been, for this reason.
+    case notSent(EditRefusal)
+    /// The clipboard did not take this batch of comments.
+    case batchNotCopied(Int64)
+    /// Images were not added to a saved board, for this reason.
+    case notPut(RoundRefusal)
+    /// Images may have been added to a saved board.
+    case mayHavePut
+    /// Nothing was pasted, for this reason.
+    case notPasted(PasteRefusal)
 
     /// What the window says; nil when there is nothing left to say.
     public var message: String? {
@@ -42,7 +74,8 @@ public enum WindowNews: Equatable, Sendable {
         case .notOpened(let refusal): refusal.message
         case .added(let warnings): warnings.isEmpty ? nil : "Images added. Some previews couldn’t be saved."
         case .notAdded(let error, .notCommitted): "Couldn’t add the images. \(sentence(error.message)) No round was added."
-        case .notAdded(let error, .committed): "The images were added, but an error followed. \(sentence(error.message))"
+        case .notAdded(_, .committed): "The images were added, but an error followed."
+        case .notAdded(_, .mayHaveBeenRemoved): LastDrop.mayHaveBeenRemovedMessage
         case .notAdded(let error, .recordNamesOther), .notAdded(let error, .unreadable):
             "Couldn’t add the images. \(sentence(error.message)) Whether a round was added is not known: look at the board before you add them again."
         case .busy(let kind): "\(kind.underWay). Try again when it finishes."
@@ -64,6 +97,25 @@ public enum WindowNews: Equatable, Sendable {
         case .quitting: "Tack is about to quit. Cancel that to save a copy."
         case .notExported(let reason): "Couldn’t export the board. \(sentence(reason))"
         case .notShared(let reason): "Couldn’t share the board. \(sentence(reason))"
+        case .sheetChanged: nil
+        case .sheetNotMade(let refusal): "Couldn’t make a sheet. \(refusal.reason)"
+        case .edited: nil
+        case .labelNotOneLine: "Use one line of text."
+        case .commentBlank: "A comment can’t be blank. Press Escape to keep the one there was."
+        case .commentTooLong(let excess):
+            "Too long by \(excess) \(excess == 1 ? "byte" : "bytes"). A comment holds \(Comment.longest) bytes."
+        case .notAPixel(let failure): failure.message
+        case .pinMissed(let advice), .notDrawn(let advice): advice
+        case .notEdited(let edit, let refusal): edit.message(of: refusal)
+        case .notSent(.mayHaveLanded): "The comments may have been sent. Reload before trying again."
+        case .notSent(let refusal) where refusal.isConflict: "The comments changed. Review them again."
+        case .notSent(let refusal): "Couldn’t send the comments. \(refusal.reason)"
+        case .batchNotCopied(let number): "Couldn’t copy batch \(number). Try again."
+        case .notPut(let refusal): "Couldn’t add the images. \(refusal.reason) No round was added."
+        case .mayHavePut: "The images may have been added. Reload before trying again."
+        case .notPasted(let refusal): "Couldn’t paste. \(refusal.reason)"
+        case .notRenamed(let name, to: let typed, let refusal):
+            "Couldn’t rename \(inQuotes(name.rawValue))\(typed == name.rawValue || typed.allSatisfy(\.isWhitespace) ? "" : " to \(inQuotes(typed))"). \(refusal.reason)"
         }
     }
 
@@ -73,8 +125,11 @@ public enum WindowNews: Equatable, Sendable {
         case .notAdded(_, .notCommitted): [.addAgain]
         case .notReopened(let saved, _): [.reveal(saved.board), .retry]
         case .notSaved(.otherVolume): [.saveAs]
+        case .notEdited(let edit, let refusal): edit.offers(after: refusal)
+        case .mayHavePut, .notSent(.mayHaveLanded): [.reload]
         case .notOpened, .added, .notAdded, .busy, .deciding, .saved, .notSaved, .notTrashed, .copied, .notCopied, .folderNotChecked,
-             .quitting, .notExported, .notShared: []
+             .quitting, .notExported, .notShared, .sheetChanged, .sheetNotMade, .notRenamed, .edited, .labelNotOneLine, .commentBlank,
+             .commentTooLong, .notAPixel, .pinMissed, .notDrawn, .notSent, .batchNotCopied, .notPut, .notPasted: []
         }
     }
 
@@ -84,16 +139,21 @@ public enum WindowNews: Equatable, Sendable {
         case .notOpened(.notReopened(let refusal)): refusal.details
         case .added(let warnings) where !warnings.isEmpty:
             warnings.map { "\($0.image.path): \($0.error.message)" }.joined(separator: "\n")
+        case .notAdded(.notAddedAgain, .mayHaveBeenRemoved): nil
+        case .notAdded(let error, .committed), .notAdded(let error, .mayHaveBeenRemoved): sentence(error.message)
         case .notAdded(_, .unreadable(let error)): "What its record says can’t be read: \(sentence(error.message))"
         case .notAdded(_, .recordNamesOther(nil)): "Its record names no round as the last begun on it."
-        case .notAdded(_, .recordNamesOther(.committed(let round)?)), .notAdded(_, .recordNamesOther(.notCommitted(let round)?)):
+        case .notAdded(_, .recordNamesOther(.committed(let round)?)), .notAdded(_, .recordNamesOther(.notCommitted(let round)?)),
+             .notAdded(_, .recordNamesOther(.mayHaveBeenRemoved(let round)?)):
             "Its record names another round as the last begun on it: \(round.rawValue)."
         case .notSaved(let failure), .notCopied(let failure): failure.path
         case .folderNotChecked(_, let error): sentence(error.message)
         case .notTrashed(.notMoved(let path, _)): path
         case .copied(let copied): copied.board.filePath
         case .notReopened(let saved, _): saved.folderLeft.map { "The temporary folder stays: \(sentence($0.message))" }
-        case .notOpened, .added, .notAdded, .busy, .deciding, .saved, .notTrashed, .quitting, .notExported, .notShared: nil
+        case .notOpened, .added, .notAdded, .busy, .deciding, .saved, .notTrashed, .quitting, .notExported, .notShared, .sheetChanged,
+             .sheetNotMade, .notRenamed, .edited, .labelNotOneLine, .commentBlank, .commentTooLong, .notAPixel, .pinMissed,
+             .notDrawn, .notEdited, .notSent, .batchNotCopied, .notPut, .mayHavePut, .notPasted: nil
         }
     }
 }
@@ -108,6 +168,12 @@ public enum NewsOffer: Equatable, Sendable {
     case reveal(URL)
     /// Read the window's board again.
     case retry
+    /// Read the window's board again before anything else is edited on it.
+    case reload
+    /// Leave the edits to undo and to make again as they are.
+    case cancel
+    /// Forget this edit, which can no longer be undone or made again.
+    case skip(HistoryStep, EditHistory.Entry)
 
     public var title: String {
         switch self {
@@ -115,6 +181,9 @@ public enum NewsOffer: Equatable, Sendable {
         case .saveAs: "Save As…"
         case .reveal: "Reveal in Finder"
         case .retry: "Retry"
+        case .reload: "Reload"
+        case .cancel: "Cancel"
+        case .skip: "Skip"
         }
     }
 }
@@ -137,6 +206,136 @@ extension SaveFailure {
         switch self {
         case .collision(let path), .unsafePlacement(let path, _), .otherVolume(let path): path
         case .emptyBoard, .failed: nil
+        }
+    }
+}
+
+extension SheetRefusal {
+    /// Why the board's sheets are as they were, and what to do about it.
+    fileprivate var reason: String {
+        switch self {
+        case .anotherBoard: "Another board is at its path now."
+        case .quitting: "Tack is about to quit."
+        case .failed(.invalidSheetName(let text)):
+            text.allSatisfy(\.isWhitespace)
+                ? "A sheet’s name can’t be blank."
+                : "A sheet’s name can’t start or end with a space, or hold a line break or a control character."
+        case .failed(.duplicateSheet): "Another sheet has that name."
+        case .failed(.sheetRenamed(_, let found, _)):
+            "Meanwhile it was renamed \(inQuotes(found.rawValue)), and keeps that name until you rename it again."
+        case .failed(.sheetIDNotFound): "It is no longer on the board."
+        case .failed(let error): sentence(error.message)
+        }
+    }
+}
+
+extension BoardEdit {
+    /// What the window says once the edit was refused for `refusal`: of a conflict what to do about it, and of anything else
+    /// the reason.
+    fileprivate func message(of refusal: EditRefusal) -> String {
+        switch (kind, refusal) {
+        case (_, .mayHaveLanded): "The edit may have landed. Reload before trying again."
+        case (.step(.undo, _), _) where refusal.isConflict: "Can’t undo because the board changed."
+        case (.step(.redo, _), _) where refusal.isConflict: "Can’t redo because the board changed."
+        case (.deletion, .failed(.comments(.changed, _))), (.deletion, .failed(.openComments)): "The comments changed. Review them again."
+        case (.deletion, _) where refusal.isConflict: "The pictures or marks changed. Review them again."
+        case (.deletion, _): "Couldn’t delete. \(refusal.reason)"
+        case (.move(let move, _), .failed(let error)) where move.isOffElsewhere(error): "That sheet changed. Choose it again."
+        case (.move(let move, _), .failed(.orderChanged)) where move.ownRound != nil: "The order changed. Make the round again."
+        case (.move(let move, _), _) where move.ownRound != nil && refusal.isConflict: "The pictures or marks changed. Make the round again."
+        case (.move(let move, _), _) where move.ownRound != nil: "Couldn’t make the round. \(refusal.reason)"
+        case (.move, .failed(.orderChanged)): "The order changed. Move again."
+        case (.repack, _) where refusal.isConflict: "The round changed. Repack it again."
+        case (.repack, _): "Couldn’t repack. \(refusal.reason)"
+        case (.move, _) where refusal.isConflict: "The pictures or marks changed. Review them again."
+        case (.move, _): "Couldn’t move. \(refusal.reason)"
+        case (.label, .failed(.labelChanged)): "The label changed. Copy your text or press Escape."
+        case (.label, _) where refusal.isConflict, (.picture, _) where refusal.isConflict:
+            HeldPictures.changed
+        case (.picture, _): refusal.reason
+        case (.comment(.putting), .failed(.comments(.missingPicture, _))): "The picture is gone. Copy your text or press Escape."
+        case (.comment(.putting), .failed(.comments(.tooManyOpen, _))): "100 comments wait to be sent already. Send them first."
+        case (.comment(.putting), _) where refusal.isConflict: "The picture changed. Copy your text or press Escape."
+        case (.comment(.changing), _) where refusal.isConflict: "The comment changed. Copy your text or press Escape."
+        case (.comment(.taking), _) where refusal.isConflict: "The comment changed. Review it again."
+        case (.comment(.putting), _): "Couldn’t add the comment. \(refusal.reason)"
+        case (.comment(.changing), _): "Couldn’t change the comment. \(refusal.reason)"
+        case (.comment(.taking), _): "Couldn’t remove the comment. \(refusal.reason)"
+        case (.mark, _) where refusal.isConflict: "The picture or mark changed. Review it again."
+        case (.mark(let change, _, _), _):
+            "Couldn’t \(change.from == nil ? "add" : change.to == nil ? "remove" : "change") the mark. \(refusal.reason)"
+        case (.step(.undo, _), _): "Couldn’t undo. \(refusal.reason)"
+        case (.step(.redo, _), _): "Couldn’t redo. \(refusal.reason)"
+        case (.label, _): "Couldn’t change the label. \(refusal.reason)"
+        }
+    }
+
+    fileprivate func offers(after refusal: EditRefusal) -> [NewsOffer] {
+        if refusal == .mayHaveLanded { return [.reload] }
+        guard case .step(let step, let entry) = kind, refusal.isConflict else { return [] }
+        return [.cancel, .skip(step, entry)]
+    }
+}
+
+extension WindowNews {
+    /// Whether it is about what is typed of a comment, and goes beside that.
+    public var isOfTypedComment: Bool {
+        switch self {
+        case .commentBlank, .commentTooLong, .notAPixel: true
+        case .notEdited(let edit, let refusal): edit.isOfTypedComment && offers.isEmpty && refusal != .mayHaveLanded
+        default: false
+        }
+    }
+}
+
+extension SheetMove {
+    /// Whether `error` says that the sheet the move goes to is gone or has another name.
+    fileprivate func isOffElsewhere(_ error: TackError) -> Bool {
+        guard case .away(_, let target, _) = way else { return false }
+        return switch error {
+        case .sheetRenamed: true
+        case .sheetIDNotFound(let id, _): id == target.id
+        default: false
+        }
+    }
+}
+
+extension EditRefusal {
+    /// Why the board is as it was.
+    fileprivate var reason: String {
+        switch self {
+        case .quitting: "Tack is about to quit."
+        case .busy: "Tack is still at work on the board."
+        case .failed(let error): sentence(error.message)
+        case .anotherBoard, .mayHaveLanded: preconditionFailure("what a window says of \(self) gives no reason")
+        }
+    }
+}
+
+extension RoundRefusal {
+    /// Why the board is as it was.
+    fileprivate var reason: String {
+        switch self {
+        case .anotherBoard: "Another board is at its path now."
+        case .quitting: "Tack is about to quit."
+        case .failed(.sheetIDNotFound): "The sheet is no longer on the board."
+        case .failed(let error): sentence(error.message)
+        }
+    }
+}
+
+extension PasteRefusal {
+    /// Why nothing came of the paste, and what to do about it.
+    fileprivate var reason: String {
+        switch self {
+        case .clipboardChanged: "The clipboard changed meanwhile. Paste again."
+        case .noBytes: "The clipboard no longer holds the image. Copy it again."
+        case .image(.notAnImage): "The clipboard holds no image Tack can read."
+        case .image(.tooLarge(let width, let height)):
+            "The image is \(width)x\(height) px; each side must be at most \(PixelSize.maxSide) px."
+        case .image(.cutShort): "The image is cut short. Copy it again."
+        case .image(.notEncoded): "The image can’t be made a PNG."
+        case .failed(let reason): sentence(reason)
         }
     }
 }
@@ -203,8 +402,7 @@ public struct DropHint: Equatable, Sendable {
         } else {
             switch target {
             case .blankBoard: self.init(text: "Start Temporary Board", takes: true)
-            case .draft: self.init(text: "Add as New Round", takes: true)
-            case .savedBoard: self.init(text: DropRefusal.savedReadOnly.message, takes: false)
+            case .draft, .savedBoard: self.init(text: "Add as New Round", takes: true)
             }
         }
     }
@@ -226,7 +424,7 @@ extension DropRefusal {
         case .notAnImage(let path): "Couldn’t add \(quoted(path)). It isn’t a regular file. No round was added."
         case .lookup(let path, let errno): "Can’t read \(quoted(path)). \(String(cString: strerror(errno)))."
         case .board(let error): "Can’t open \(error.boardPath.map(quoted) ?? "the board"). \(sentence(error.message))"
-        case .savedReadOnly: "This board is saved. Use New Board and drop the images there to start a temporary board."
+        case .noSheetShown: "This window shows no sheet yet. Try again once it does."
         case .notATemporaryBoard(let path): "Can’t open \(path): it is in Tack’s folder of temporary boards, but is not one."
         case .temporaryBoard(let error): "Can’t open this temporary board: \(error.message)."
         case .emptyTemporaryBoard(let path): "Can’t open the temporary board at \(path): nothing was ever added to it."
@@ -243,7 +441,7 @@ extension DropRefusal {
         case .folder(let path), .notAnImage(let path): path
         case .lookup(let path, let errno): "\(path): \(String(cString: strerror(errno)))"
         case .board(let error): "\(error.code): \(error.message)"
-        case .filesOnly, .oneBoardOnly, .savedReadOnly, .notATemporaryBoard, .temporaryBoard, .emptyTemporaryBoard,
+        case .filesOnly, .oneBoardOnly, .noSheetShown, .notATemporaryBoard, .temporaryBoard, .emptyTemporaryBoard,
              .unrecordedTemporaryBoard: nil
         }
     }
@@ -260,9 +458,15 @@ extension DraftStoreError {
         case .copyRefused(let path, let problem): "\(path) \(problem.message)"
         case .otherVolume(_, let destination): "\(destination) is on another disk. Save a copy there, or choose a place on this disk"
         case .notADraft(let folder, let problem): "\(folder) is not a temporary board Tack can use: \(problem.message)"
+        case .notAddedAgain(.mayHaveBeenRemoved): LastDrop.mayHaveBeenRemovedMessage
+        case .notAddedAgain: "Its record names another round as the last begun on it"
         case .leftBehind(let error, let folder, let leftover): "\(error.message); \(folder) stays: \(leftover.message)"
         }
     }
+}
+
+extension LastDrop {
+    static let mayHaveBeenRemovedMessage = "The images dropped last may have been removed again. Check the board."
 }
 
 extension CopyProblem {
@@ -336,7 +540,12 @@ func sentence(_ message: String) -> String {
 
 /// A path's last name in curly quotes, as the window's words name a file.
 func quoted(_ path: String) -> String {
-    "‘\(URL(filePath: path).lastPathComponent)’"
+    inQuotes(URL(filePath: path).lastPathComponent)
+}
+
+/// `name` in curly quotes. One typed or pasted at length is cut.
+private func inQuotes(_ name: String) -> String {
+    name.count > 300 ? "‘\(name.prefix(300))…’" : "‘\(name)’"
 }
 
 extension WindowNews {
@@ -351,11 +560,12 @@ extension WindowNews {
     public var kind: Kind {
         switch self {
         case .notOpened, .notAdded, .notReopened, .notSaved, .notTrashed, .notCopied, .folderNotChecked,
-             .notExported, .notShared: .failure
+             .notExported, .notShared, .sheetNotMade, .notRenamed, .labelNotOneLine, .commentBlank, .commentTooLong, .notAPixel,
+             .notEdited, .notSent, .batchNotCopied, .notPut, .mayHavePut, .notPasted: .failure
         case .added(let warnings): warnings.isEmpty ? .notice : .failure
         case .saved(let saved): saved.folderLeft == nil ? .notice : .failure
         case .copied(let copied): copied.warnings.isEmpty ? .notice : .failure
-        case .busy, .deciding, .quitting: .notice
+        case .busy, .deciding, .quitting, .sheetChanged, .edited, .pinMissed, .notDrawn: .notice
         }
     }
 }
@@ -378,6 +588,18 @@ public func headline(of message: String) -> (first: String, rest: String) {
 extension DropHint {
     /// The hint for a drag whose source lets nothing be copied.
     public static let filesOnly = DropHint(text: DropRefusal.filesOnly.message, takes: false)
+
+    /// The hint for images over the window of a saved board that shows no sheet yet.
+    public static let noSheetShown = DropHint(text: DropRefusal.noSheetShown.message, takes: false)
+
+    /// The hint for a drag over a window in which a comment is typed.
+    public static let commentFirst = DropHint(text: "Finish the comment first.", takes: false)
+
+    /// The hint for a drag over a window in which a crop is being chosen.
+    public static let cropFirst = DropHint(text: HeldPictures.cropFirst, takes: false)
+
+    /// The hint for a drag over a window that has a question or a panel open on it.
+    public static let answerFirst = DropHint(text: "Answer what this window asks first.", takes: false)
 
     /// How many images a drop of `offer` would put on a board: none for a drag refused, or for a board to open.
     public func images(in offer: [OfferedItem]) -> Int {

@@ -68,6 +68,8 @@ private let creationRemnant = ".Untitled.tack.\(remnantUUID).creating"
 @Test("Trash takes only the record temporaries and board creation folders a stopped write leaves, checked byte for byte and kind for kind without following links, and refuses every other shape, naming it")
 func trashChecksCanonicalRemnantsAndRejectsLinks() throws {
     let empty = BoardFile.encode(.empty)
+    // As Tack 2026.12.2 writes an empty board.
+    let formatTwo = Data("{\n  \"format\" : 2,\n  \"marks\" : [\n\n  ],\n  \"revision\" : 0,\n  \"rounds\" : [\n\n  ]\n}\n".utf8)
     func creation(_ trash: TrashCase, images: Bool = true, manifest: Data? = nil) throws {
         try #require(mkdir(trash.path(creationRemnant), 0o755) == 0)
         if images { try #require(mkdir(trash.path("\(creationRemnant)/images"), 0o755) == 0) }
@@ -88,6 +90,13 @@ func trashChecksCanonicalRemnantsAndRejectsLinks() throws {
             try creation(t, manifest: empty.prefix(empty.count / 2))
         }, .moved),
         ("a creation folder with an empty board's whole board.json", { t in try creation(t, manifest: empty) }, .moved),
+        ("a creation folder with the first bytes of an empty format 2 board's board.json", { t in
+            try creation(t, manifest: formatTwo.prefix(16))
+        }, .moved),
+        ("a creation folder with an empty format 2 board's whole board.json", { t in try creation(t, manifest: formatTwo) }, .moved),
+        ("a creation folder with a format 2 board's board.json at another revision", { t in
+            try creation(t, manifest: Data(String(decoding: formatTwo, as: UTF8.self).replacingOccurrences(of: ": 0", with: ": 1").utf8))
+        }, .refused([creationRemnant])),
         ("an empty JSON object", { t in try record(t, Data("{}".utf8)) }, .refused([recordRemnant])),
         ("an empty JSON object with spaces", { t in try record(t, Data("{ }\n".utf8)) }, .refused([recordRemnant])),
         ("another draft's record", { t in
@@ -620,7 +629,7 @@ func addAndMarkRefuseExhaustedRevision() throws {
     let replay = try tack { () throws(TackError) in
         try held.addRound(
             [ImportRequest(source: URL(filePath: folder.path("a.png")), label: nil)], columns: ColumnCount(1)!,
-            id: existing.id, in: root, recording: nil)
+            id: existing.id, to: .sheet(.only), in: root, recording: nil)
     }
     #expect(replay.round == existing && replay.board.revision == Revision(lastRevision))
     #expect(try boardState(board) == before)
@@ -771,5 +780,5 @@ func commandStreamsMatchExitStatus() throws {
     #expect(try tack("list", "missing.tack", in: folder) == CommandResult(
         status: 1, stdout: "", stderr: errorLine("board-not-found", "no board at \(folder.path("missing.tack"))")))
     #expect(try tack([], in: folder) == CommandResult(
-        status: 2, stdout: "", stderr: errorLine("usage", "usage: tack new|add|list|mark|open|export <board.tack> ... Start with tack list <board.tack>.")))
+        status: 2, stdout: "", stderr: errorLine("usage", "usage: tack new|add|list|comments|mark|edit|wait|done|open|export <board.tack> ... Start with tack list <board.tack>.")))
 }

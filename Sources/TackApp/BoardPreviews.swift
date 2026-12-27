@@ -41,7 +41,7 @@ final class BoardPreviews: NSView {
         let view = NSImageView(frame: NSRect(origin: origin, size: NSSize(width: 68, height: 54)))
         view.imageScaling = .scaleProportionallyUpOrDown
         view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        view.layer?.backgroundColor = NSColor.controlBackgroundColor.inDarkWindow
         view.layer?.cornerRadius = 7
         view.layer?.masksToBounds = true
         view.setAccessibilityElement(false)
@@ -50,8 +50,8 @@ final class BoardPreviews: NSView {
     }
 }
 
-/// Serializes the file reads off the main actor. Only the scan owns recovery decisions.
-private actor PreviewReader {
+/// Serializes the file reads off the main actor, for all windows. Only the scan owns recovery decisions.
+actor PreviewReader {
     static let shared = PreviewReader()
 
     func pictures(for entry: RecoveryEntry) -> [CGImage] {
@@ -69,21 +69,55 @@ private actor PreviewReader {
             let folder = try BoardFolder.open(at: url)
             let board = try folder.read()
             var pictures: [CGImage] = []
-            for round in board.rounds {
-                for panel in round.panels {
-                    guard !Task.isCancelled else { return [] }
-                    let result = loadThumbnail(of: panel.image, size: panel.size, in: folder, allocate: PreviewPixels.init)
-                    // An unreadable panel leaves room for the next one.
-                    if case .success(let thumbnail) = result, let image = thumbnail.pixels.image() {
-                        pictures.append(image)
-                        if pictures.count == 2 { return pictures }
-                    }
+            for panel in board.panels {
+                guard !Task.isCancelled else { return [] }
+                let source: SheetPreview.Source = panel.transform.storedCrop == nil ? .thumbnail : .stored(longestSide: ThumbnailFile.longestSide)
+                // An unreadable panel leaves room for the next one.
+                if let pixels = image(of: panel, from: source, in: folder), let picture = SheetPreview.upright(pixels, as: panel.transform) {
+                    pictures.append(picture)
+                    if pictures.count == 2 { return pictures }
                 }
             }
             return pictures
         } catch {
             // A moved or unreadable board keeps the photo tile and the scan's message.
             return []
+        }
+    }
+
+    /// The picture of the sheet `request` is for, on nothing. A panel whose image is not read, or cannot be, is a plain
+    /// rectangle. Once its task is cancelled no other image is read.
+    func picture(for request: SheetPreviews<CGImage>.Request) -> CGImage {
+        let preview = SheetPreview(of: request.rounds, size: request.size), size = request.size
+        let scale = SheetPreview.pixelsPerPoint
+        let context = CGContext(
+            data: nil, width: Int(size.width) * scale, height: Int(size.height) * scale, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        context.interpolationQuality = .high
+        var pixels: [PictureSource: CGImage] = [:]
+        for panel in preview.toRead where !Task.isCancelled {
+            pixels[PictureSource(panel)] = image(of: panel, from: preview.source(of: panel), in: request.folder)
+        }
+        // Back to front, also those with no image: what lies over another picture covers it.
+        for place in preview.places { place.draw(pixels[place.key], in: context, height: size.height) }
+        return context.makeImage()!
+    }
+
+    /// The part `panel` shows of its image in the board `folder`, as that is stored, on the canvas colour; nil when it cannot be read.
+    private func image(of panel: Panel, from source: SheetPreview.Source, in folder: BoardFolder) -> CGImage? {
+        switch source {
+        case .thumbnail:
+            let result = loadThumbnail(of: panel.image, size: panel.size, in: folder, allocate: PreviewPixels.init)
+            guard case .success(let thumbnail) = result else { return nil }
+            return thumbnail.pixels.image()
+        case .stored(let longestSide):
+            guard case .success(let reduced) = openPicture(
+                atPath: folder.path(of: panel.image), size: panel.size, crop: panel.transform.storedCrop, longestSide: longestSide)
+            else { return nil }
+            let pixels = PreviewPixels(width: reduced.width, height: reduced.height)
+            flattenOntoCanvas(reduced, into: pixels.bytes)
+            return pixels.image()
         }
     }
 }

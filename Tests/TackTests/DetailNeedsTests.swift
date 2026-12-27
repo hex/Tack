@@ -28,13 +28,14 @@ private func panel(_ number: Int, size: PixelSize? = nil) -> Panel {
 /// 60 images in a round of `columns` columns, 30 more in a round of 6, and every fourth of the first 60
 /// again in a round of 5. Image 0 shows a third time at a smaller size, so its panels need different
 /// levels at once.
-private func board(columns: Int) -> Board {
-    Board.empty
-        .appending(Round(id: .generate(), columns: ColumnCount(columns)!, panels: (0..<60).map { panel($0) })!)
-        .appending(Round(id: .generate(), columns: ColumnCount(6)!, panels: (60..<90).map { panel($0) })!)
-        .appending(Round(
+private func rounds(columns: Int) -> [Round] {
+    [
+        Round(id: .generate(), columns: ColumnCount(columns)!, panels: (0..<60).map { panel($0) })!,
+        Round(id: .generate(), columns: ColumnCount(6)!, panels: (60..<90).map { panel($0) })!,
+        Round(
             id: .generate(), columns: ColumnCount(5)!,
-            panels: stride(from: 0, to: 60, by: 4).map { panel($0) } + [panel(0, size: PixelSize(width: 461, height: 1027)!)])!)
+            panels: stride(from: 0, to: 60, by: 4).map { panel($0) } + [panel(0, size: PixelSize(width: 461, height: 1027)!)])!,
+    ]
 }
 
 /// The needs worked out the plain way: the panels `camera` shows, picked nearest the view's centre
@@ -71,7 +72,7 @@ private func plainNeeds(of layout: BoardLayout, at camera: Camera, in viewport: 
 func detailNeedsMatchThePlainWorking() {
     let wide = Viewport(size: ViewSize(width: 1800, height: 1130), backingScale: 2)
     let tall = Viewport(size: ViewSize(width: 1100, height: 1300), backingScale: 2)
-    let first = BoardLayout(board: board(columns: 9))
+    let first = BoardLayout(rounds: rounds(columns: 9))
     var needs = DetailNeeds(layout: first)
     var view = ViewCamera(.fitting(first.bounds, in: wide))
     var time = 0.0
@@ -123,7 +124,7 @@ func detailNeedsMatchThePlainWorking() {
     frame(layout: first, in: tall)
     frame(layout: first, in: tall)
     // A board change under the same camera: every panel of the first round moves.
-    let second = BoardLayout(board: board(columns: 8))
+    let second = BoardLayout(rounds: rounds(columns: 8))
     #expect(plainNeeds(of: second, at: resting, in: tall) != plainNeeds(of: first, at: resting, in: tall))
     needs = DetailNeeds(layout: second)
     frame(layout: second, in: tall)

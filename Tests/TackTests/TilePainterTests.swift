@@ -25,7 +25,7 @@ private func boardLayout(_ sizes: [(width: Int, height: Int)]) -> (layout: Board
             size: PixelSize(width: size.width, height: size.height)!)
     }
     let round = Round(id: RoundID(rawValue: "r-00000000-0000-4000-8000-000000000000")!, columns: ColumnCount(2)!, panels: panels)!
-    return (BoardLayout(board: Board(revision: Revision(1), rounds: [round], marks: [])), panels.map(\.id))
+    return (BoardLayout(rounds: [round]), panels.map(\.id))
 }
 
 /// A view of a board: the scene point at a bitmap's top-left corner, the bitmap's pixels per scene pixel,
@@ -150,7 +150,7 @@ private func pixels(of painter: MarkPainter, view: View, over backdrop: Data? = 
 }
 
 /// Numbers that follow from a seed alone: SplitMix64.
-private struct Numbers {
+struct Numbers {
     var state: UInt64
 
     mutating func next() -> UInt64 {
@@ -253,7 +253,7 @@ private func stackedMarks(_ numbers: inout Numbers, layout: BoardLayout) -> (vie
         return Stroke(width: MarkLength(pixels / scale)!, color: MarkColor(numbers.pick(palette))!)
     }
     func someShape() -> StackedShape {
-        let panel = numbers.chance(50) ? numbers.pick(layout.placements).panel.id : nil
+        let panel = numbers.chance(50) ? numbers.pick(Array(layout.placements)).panel.id : nil
         let aligned = numbers.chance(50)
         let from = localPoint(on: panel, aligned: aligned)
         // One time in six the shape's points all land on one point.

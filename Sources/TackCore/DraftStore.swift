@@ -36,6 +36,9 @@ public enum DraftStoreError: Error, Equatable, Sendable {
     case otherVolume(board: String, destination: String)
     /// The folder at `folder` is not a draft this process can use, for the reason `problem` gives.
     case notADraft(folder: String, DraftProblem)
+    /// A drop was not added again: this is what came of the last drop the draft's record names, which is
+    /// another drop or one whose round may have been removed.
+    case notAddedAgain(LastDrop)
     /// `error` stopped an operation on the draft whose folder is `folder`, which then left that
     /// folder, or some of it, in place, for the reason `leftover` gives.
     indirect case leftBehind(DraftStoreError, folder: String, Leftover)
@@ -50,8 +53,9 @@ public struct FoundDraft: Equatable, Sendable {
 
 /// What recovery finds a draft holds, or why it is not one it can use.
 public enum FoundState: Equatable, Sendable {
-    /// A board holding a committed round, at `revision`: the draft can be reopened. `lastDrop` says
-    /// whether the last drop begun on it committed; nil when the record names none.
+    /// A board something was added to, now at `revision`: the draft can be reopened, also with every round
+    /// removed since. `lastDrop` says whether the last drop begun on it committed; nil when the record names
+    /// none.
     case recoverable(revision: Revision, lastDrop: LastDrop?)
     /// A first drop that never committed: no record yet, as `isStoppedFirstDrop` tells it, no board, or
     /// a board at revision 0.
@@ -66,13 +70,16 @@ public enum FoundState: Equatable, Sendable {
 }
 
 /// Whether the last drop begun on a draft committed, told by its round's id, which the drop chose
-/// before its images were imported.
+/// before its images were imported, and by the revision the board was at then.
 public enum LastDrop: Equatable, Sendable {
-    /// The round is on the board.
+    /// The round is on the board, on any of its sheets, whichever of its pictures are left on it.
     case committed(RoundID)
-    /// The round is not on the board, so the drop never committed: adding it again with that round id
-    /// adds it once.
+    /// The round is not on the board, which is still at the revision the drop began on, so the drop never
+    /// committed: adding it again with that round id adds it once.
     case notCommitted(RoundID)
+    /// The round is not on the board, which changed since the drop began: the drop never committed, or its
+    /// round was removed since. It is not to be added again.
+    case mayHaveBeenRemoved(RoundID)
 }
 
 /// Why a folder in the draft store is not a draft an operation can use.
@@ -143,6 +150,8 @@ public enum Leftover: Equatable, Sendable {
 public struct RoundAdded: Sendable {
     public let board: Board
     public let round: Round
+    /// Whether the round was on the board already, where the drop had put it before: nothing was written then.
+    public let wasThere: Bool
     public let thumbnailFailures: [ThumbnailFailure]
 }
 
@@ -224,7 +233,7 @@ public struct DraftStore: Sendable {
             case .inUse: return .inUse
             case .notADraft(_, let problem): return .problem(problem)
             case .tack(let failure): return .problem(.unreadable(failure))
-            case .otherVolume, .destinationInside, .destinationFolderChanged, .leftBehind, .copyRefused:
+            case .otherVolume, .destinationInside, .destinationFolderChanged, .leftBehind, .copyRefused, .notAddedAgain:
                 preconditionFailure("finding a draft only reads it and writes its record: \(error)")
             }
         }
@@ -344,19 +353,79 @@ public final class Draft: Sendable {
     /// The draft's board, Untitled.tack in its folder.
     public var boardURL: URL { folder.appending(path: DraftStore.boardName, directoryHint: .isDirectory) }
 
-    /// Adds `imports` to the draft's board as the round `round`, a panel per import in the order given,
-    /// all in one row, as `tack add` does: a refused import leaves the board as it was. The draft's
-    /// record names the round before its images are imported. A board already holding the round is
-    /// left as it is and the round given back, so a drop whose result was lost, added again with the
-    /// same round id, is added once; a drop that never committed is added. A failure after the images
-    /// were stored leaves those images in the images folder, named by no panel, and board.json as it
-    /// was, or holding the round when only the board folder's flush failed: `lastDrop` tells which.
-    public func appendRound(_ imports: [ImportRequest], as round: RoundID) throws(DraftStoreError) -> RoundAdded {
+    /// Adds `imports` to the sheet `target` means of the draft's board as the round `round`, a panel per
+    /// import in the order given, all in one row, as `tack add` does: a refused import leaves the board
+    /// as it was. The draft's record names the round before its images are imported. A board already
+    /// holding the round, on any sheet, is left as it is and the round given back, so a drop whose result
+    /// was lost, added again with the same round id, is added once, as `addAgain` adds it. A failure after
+    /// the images were stored leaves those images in the images folder, named by no panel, and board.json as
+    /// it was, or holding the round when only the board folder's flush failed: `lastDrop` tells which.
+    /// `onAppend` is given the board with the round just before it is written: when the add then fails and
+    /// `lastDrop` tells that the drop committed, that is what it wrote.
+    public func appendRound(
+        _ imports: [ImportRequest], as round: RoundID, to target: SheetTarget = .only, onAppend: (Board) -> Void = { _ in }
+    ) throws(DraftStoreError) -> RoundAdded {
         operations.lock()
         defer { operations.unlock() }
+        if try holding(readRecord()).drop.round == round {
+            return try addRecorded(imports, as: round, to: target, onAppend: onAppend)
+        }
         let board = try beginDrop(round)
         defer { close(board) }
-        return try add(imports, as: round, to: board, recording: nil)
+        return try add(imports, as: round, to: target, in: board, recording: nil, onAppend: onAppend)
+    }
+
+    /// Adds the drop whose round is `round` again, as `appendRound` adds it, only while the draft's record names
+    /// it as the last drop begun. A round of it on the board, on any sheet and whatever became of it since, is
+    /// given back as it is. One that is not there is added only to the board as it was when the drop began:
+    /// refused with `notAddedAgain` when the board changed since, for the round may have been removed, and
+    /// when the record names another drop. All of that is told from the record and the board as they are
+    /// under the board's writer lock, once the images are stored; a refused drop leaves none of them.
+    /// `onAppend` is as `appendRound` takes it.
+    public func addAgain(
+        _ imports: [ImportRequest], as round: RoundID, to target: SheetTarget, onAppend: (Board) -> Void = { _ in }
+    ) throws(DraftStoreError) -> RoundAdded {
+        operations.lock()
+        defer { operations.unlock() }
+        return try addRecorded(imports, as: round, to: target, onAppend: onAppend)
+    }
+
+    /// Adds again as `addAgain` says, for a caller that holds the operations lock.
+    private func addRecorded(
+        _ imports: [ImportRequest], as round: RoundID, to target: SheetTarget, onAppend: (Board) -> Void
+    ) throws(DraftStoreError) -> RoundAdded {
+        let (inode, _) = try holding(readRecord())
+        try checkBoard(inode)
+        let board = try openBoard(inode)
+        defer { close(board) }
+        var refusal: DraftStoreError?
+        do throws(DraftStoreError) {
+            return try add(imports, as: round, to: target, in: board, recording: nil, checking: { current throws(TackError) in
+                do throws(DraftStoreError) {
+                    try checkAddAgain(round, to: inode, on: current)
+                } catch {
+                    refusal = error
+                    throw .io(operation: "add", path: boardURL.filePath, errno: ECANCELED)
+                }
+            }, onAppend: onAppend)
+        } catch {
+            // An image of a refused drop that could not be removed is named, not the refusal.
+            if case .tack(.temporaryNotRemoved) = error { throw error }
+            throw refusal ?? error
+        }
+    }
+
+    /// Refuses the drop `round` made again on `board`, the board in the folder of inode `inode` as read now,
+    /// unless the record still names that folder and that drop, and the drop committed or never did.
+    private func checkAddAgain(_ round: RoundID, to inode: UInt64, on board: Board) throws(DraftStoreError) {
+        let (named, drop) = try holding(readRecord())
+        try checkBoard(inode)
+        guard named == inode else { throw .notADraft(folder: folder.filePath, .boardReplaced) }
+        let last = try outcome(of: drop, on: board)
+        switch last {
+        case .committed(round), .notCommitted(round): return
+        case .committed, .notCommitted, .mayHaveBeenRemoved: throw .notAddedAgain(last)
+        }
     }
 
     /// Whether the last drop begun on the draft committed; nil when its record names none, as when its
@@ -400,14 +469,15 @@ public final class Draft: Sendable {
         }
     }
 
-    /// Whether `drop` committed on `board`: whether a round of its id is on the board. A round is
-    /// never removed, so one that is not there never committed. Refused when the board is at a revision
-    /// below the one the drop began on.
+    /// What came of `drop`, told by `board`: it committed when a round of its id is on any of the sheets. One
+    /// that is not there never committed while the board is at the revision the drop began on, and may have
+    /// been removed once it is past that. Refused when the board is at a revision below it.
     func outcome(of drop: DraftRecord.Drop, on board: Board) throws(DraftStoreError) -> LastDrop {
         guard board.revision >= drop.base else {
             throw .notADraft(folder: folder.filePath, .boardRolledBack(revision: board.revision, base: drop.base))
         }
-        return board.rounds.contains { $0.id == drop.round } ? .committed(drop.round) : .notCommitted(drop.round)
+        guard board.round(drop.round) == nil else { return .committed(drop.round) }
+        return board.revision == drop.base ? .notCommitted(drop.round) : .mayHaveBeenRemoved(drop.round)
     }
 
     /// The board as the board.json of the board folder `board` is open on holds it now, as
@@ -466,7 +536,7 @@ public final class Draft: Sendable {
         let round = RoundID.generate()
         try writeRecord(DraftRecord(
             id: id, created: try readRecord().created, state: .holding(board: board.inode, drop: .init(round: round, base: Revision(0)))))
-        return try add(imports, as: round, to: board.descriptor, recording: board.published)
+        return try add(imports, as: round, to: .id(.initial), in: board.descriptor, recording: board.published)
     }
 
     /// Creates the draft's board, empty, at revision 0, and gives it held open: built in a hidden folder
@@ -564,7 +634,8 @@ public final class Draft: Sendable {
     }
 
     /// What the draft's board, open as `board`, holds: nothing added at revision 0, else its revision
-    /// and how `lastDrop`, the last drop the record names, ended on it.
+    /// and how `lastDrop`, the last drop the record names, ended on it. A board at a revision below the one
+    /// that drop began on is refused, also at revision 0.
     private func found(in board: Int32, lastDrop: DraftRecord.Drop?) throws(DraftStoreError) -> FoundState {
         let current: Board
         do throws(TackError) {
@@ -572,9 +643,8 @@ public final class Draft: Sendable {
         } catch {
             return .problem(.boardUnreadable(error))
         }
-        if current.revision == Revision(0) { return .nothingAdded }
-        return .recoverable(
-            revision: current.revision, lastDrop: try lastDrop.map { (drop) throws(DraftStoreError) in try outcome(of: drop, on: current) })
+        let last = try lastDrop.map { (drop) throws(DraftStoreError) in try outcome(of: drop, on: current) }
+        return current.revision == Revision(0) ? .nothingAdded : .recoverable(revision: current.revision, lastDrop: last)
     }
 
     /// Whether the draft's folder holds its board as the folder of inode `inode`, links not followed.
@@ -680,7 +750,7 @@ public final class Draft: Sendable {
     /// Whether `name`, a board creation folder's name in the draft's folder, holds what `createBoard`
     /// can leave there when stopped: a folder, not a link, that is empty or holds only an empty images
     /// folder, not a link, and, beside it, a regular board.json, not a link, holding the first bytes, or
-    /// all, of an empty board's board.json. Each entry is opened through the folder above it without
+    /// all, of an empty board's board.json in a format Tack reads. Each entry is opened through the folder above it without
     /// following a link. An entry gone by the time it is opened leaves nothing to move or remove.
     /// Errors name the entry.
     private func checkCreationRemnant(_ name: String) throws(TackError) -> RemnantCheck {
@@ -714,8 +784,7 @@ public final class Draft: Sendable {
         guard case .contents(let bytes, let boardFile) = try readRegularFile("board.json", in: creation, path: "\(path)/board.json") else {
             return .foreign
         }
-        let empty = BoardFile.encode(.empty)
-        guard bytes.count <= empty.count && empty.starts(with: bytes) else { return .foreign }
+        guard BoardFile.emptyBoards.contains(where: { $0.starts(with: bytes) }) else { return .foreign }
         return .creation(folder: made, images: imagesFolder, boardFile: boardFile)
     }
 
@@ -788,19 +857,27 @@ public final class Draft: Sendable {
         guard UInt64(info.st_ino) == board else { throw .notADraft(folder: folder.filePath, .boardReplaced) }
     }
 
-    /// Adds `imports` as the round `round` to the draft's board, the folder `board` is open on: a
-    /// panel per import in the order given, all in one row. Each image the add stores is recorded in
-    /// `stored`, when given: the first drop's record of what its rollback may remove.
+    /// Adds `imports` as the round `round` to the sheet `target` means of the draft's board, the folder
+    /// `board` is open on: a panel per import in the order given, all in one row. Each image the add
+    /// stores is recorded in `stored`, when given: the first drop's record of what its rollback may
+    /// remove. `check` and `onAppend` are given the board as `BoardFolder.addRound` gives it.
     func add(
-        _ imports: [ImportRequest], as round: RoundID, to board: Int32, recording stored: PublishedImages?
+        _ imports: [ImportRequest], as round: RoundID, to target: SheetTarget, in board: Int32, recording stored: PublishedImages?,
+        checking check: (Board) throws(TackError) -> Void = { _ in }, onAppend: (Board) -> Void = { _ in }
     ) throws(DraftStoreError) -> RoundAdded {
         guard !imports.isEmpty else { throw .tack(.nothingToAdd) }
         let folder = BoardFolder(url: boardURL)
         // A drop's images go in one row; `imports` is not empty, so the count is a valid ColumnCount.
+        var wasThere = true
         let added = try tack { () throws(TackError) in
-            try folder.addRound(imports, columns: ColumnCount(imports.count)!, id: round, in: board, recording: stored)
+            try folder.addRound(
+                imports, columns: ColumnCount(imports.count)!, id: round, to: .sheet(target), in: board, recording: stored, checking: check
+            ) { board in
+                wasThere = false
+                onAppend(board)
+            }
         }
-        return RoundAdded(board: added.board, round: added.round, thumbnailFailures: added.thumbnailFailures)
+        return RoundAdded(board: added.board, round: added.round, wasThere: wasThere, thumbnailFailures: added.thumbnailFailures)
     }
 
     /// Saves the draft: moves its board, the same folder, to `destination`, whose name must end in

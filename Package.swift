@@ -46,3 +46,9 @@ let package = Package(
             ]),
     ]
 )
+
+// Makes a board with comments and sends them, for trials by hand of tack wait. Only a debug build with this variable set has it,
+// so neither swift build nor scripts/build-app makes it.
+if Context.environment["TACK_COMMENTS_FIXTURE"] != nil {
+    package.targets.append(.executableTarget(name: "comments-fixture", dependencies: ["TackCore"]))
+}

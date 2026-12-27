@@ -78,7 +78,6 @@ public struct InstallCommandFlow: ~Copyable, Sendable {
             var lines = paths.lines + [
                 "In Terminal, run command -v tack. Check type -a tack for aliases and other commands.",
                 "Expect \(paths.link). Finder cannot know your shell’s PATH.",
-                "If you use Homebrew’s link, keep it.",
             ]
             if buttons.contains(.reveal) {
                 lines.append("Leave the existing command alone. You can put a link to this helper in another writable folder on your PATH.")

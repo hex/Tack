@@ -1,4 +1,5 @@
 import Foundation
+import TackCore
 
 /// A moment on the media clock, the one CACurrentMediaTime() and the display link's timestamps read,
 /// in seconds.
@@ -19,6 +20,8 @@ public struct CameraMotion: Sendable {
 
     /// Where the camera comes to rest.
     public private(set) var target: Camera
+    /// The picture reached by the last step or flip on a sheet with placed pictures.
+    public private(set) var landedPicture: PanelID?
     private var glide: Glide?
 
     public init(_ camera: Camera) {
@@ -37,8 +40,14 @@ public struct CameraMotion: Sendable {
         glide?.isRunning(at: time) ?? false
     }
 
+    /// Ends any glide at its target. The picture a step or a flip landed on stays that.
+    mutating func finishGlide() {
+        glide = nil
+    }
+
     /// Moves straight to `camera`, ending any glide.
     public mutating func jump(to camera: Camera) {
+        landedPicture = nil
         target = camera
         glide = nil
     }
@@ -46,26 +55,29 @@ public struct CameraMotion: Sendable {
     /// Moves the board by `vector` with a trackpad gesture. The glide's start and its target move by the
     /// same device pixels, so the camera shown at every moment moves by exactly `vector`.
     public mutating func pan(by vector: ViewVector, in viewport: Viewport) {
+        landedPicture = nil
         target = target.panned(by: vector, in: viewport)
         glide = glide.map { Glide(from: $0.from.panned(by: vector, in: viewport), start: $0.start) }
     }
 
-    /// Flips toward `direction` from the cell under the view's centre at the target: the cell a glide
-    /// is heading to. The glide's start and its target each move by the distance to the neighbour, at
+    /// Flips from the landed picture or the cell under the centre at the target of a glide.
+    /// The glide's start and its target each move by the distance to the neighbour, at
     /// their own scale; the glide's offset covers the same fraction of its way as its scale, so the
     /// camera shown at every moment moves by exactly that distance. Nothing moves at the board's edge.
     public mutating func flip(_ direction: FlipDirection, cells: CellGrid, in viewport: Viewport) {
         let centre = target.scenePoint(at: viewport.center, in: viewport)
-        guard let distance = cells.flipDistance(from: centre, toward: direction) else { return }
-        move(by: distance)
+        guard let landing = cells.flipLanding(from: centre, toward: direction, landed: landedPicture) else { return }
+        landedPicture = landing.id
+        move(by: landing.distance)
     }
 
-    /// Steps to the panel before or after, in board order, the one under the view's centre at the target, as a flip
-    /// moves to a neighbour. Nothing moves past the first and the last panel.
+    /// Steps in board order from the last landing, or from the panel nearest the target's centre.
+    /// Nothing moves past the first and the last panel.
     public mutating func step(_ step: PanelStep, cells: CellGrid, in viewport: Viewport) {
         let centre = target.scenePoint(at: viewport.center, in: viewport)
-        guard let distance = cells.stepDistance(step, from: centre) else { return }
-        move(by: distance)
+        guard let landing = cells.stepLanding(step, from: centre, landed: landedPicture) else { return }
+        landedPicture = landing.id
+        move(by: landing.distance)
     }
 
     /// Moves the target, and the start of a glide, by `distance` across the board.
@@ -76,6 +88,7 @@ public struct CameraMotion: Sendable {
 
     /// Glides from the camera shown at `time` to `camera`.
     public mutating func glide(to camera: Camera, time: MediaTime) {
+        landedPicture = nil
         glide = Glide(from: self.camera(at: time), start: time)
         target = camera
     }

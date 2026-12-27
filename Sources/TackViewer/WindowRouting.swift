@@ -41,7 +41,7 @@ private struct BoardPath: Hashable, Sendable {
 /// intent and, for a saved board, the folder at its path then, or nil when the path leads to none.
 public struct Resolution: Equatable, Sendable {
     public let intent: DropIntent
-    public let folder: FolderID?
+    public let folder: FileID?
 
     /// A URL event's URL, as `BoardIntake.resolve` takes it: of a board, nothing is checked but where
     /// it is, so a board that cannot be read opens a window that says why.
@@ -55,12 +55,20 @@ public struct Resolution: Equatable, Sendable {
         self.init(BoardIntake.classify(offer, on: target, drafts: drafts))
     }
 
+    /// Whether it leads to images being added, to a board or to one started for them.
+    var addsImages: Bool {
+        switch intent {
+        case .startDraft, .addRound, .addToBoard: true
+        case .open, .refused, .reuse, .busy, .reopen: false
+        }
+    }
+
     /// Whether it says what was found at a path, which another board may be at since. A temporary board is
     /// named by its id, which stands for it wherever a save puts it.
     var restsOnPath: Bool {
         switch intent {
         case .open, .refused: true
-        case .reuse, .busy, .reopen, .startDraft, .addRound: false
+        case .reuse, .busy, .reopen, .startDraft, .addRound, .addToBoard: false
         }
     }
 
@@ -71,7 +79,7 @@ public struct Resolution: Equatable, Sendable {
             folder = nil
             return
         }
-        folder = FolderID(info)
+        folder = FileID(info)
     }
 }
 
@@ -99,10 +107,10 @@ public enum WindowEffect: Equatable, Sendable {
     case restore(WindowID)
     /// Look up, off the main thread, what the URL event's URL leads to, then give it to `resolved`.
     case resolve(OpenRequest, URL)
-    /// Open a window for the saved board at `path`, read and followed by the watcher `watch`, at the
-    /// frame of the window `frameOf` unless the board has a frame of its own, in front of the
+    /// Open a window for the saved board at `path`, read and followed by the watcher `watch`, filling the
+    /// screen the window `screenOf` is on unless the board has a frame of its own, in front of the
     /// screen, and key only when `key`.
-    case openBoard(WindowID, path: String, watch: WatchGeneration, frameOf: WindowID?, key: Bool)
+    case openBoard(WindowID, path: String, watch: WatchGeneration, screenOf: WindowID?, key: Bool)
     /// Read the board of window `id` again under the watcher `watch`, which follows the folder at its
     /// path now: the window's watcher before stops.
     case watchAgain(WindowID, WatchGeneration)
@@ -126,9 +134,11 @@ public enum WindowEffect: Equatable, Sendable {
     case showProblem(WindowID, String)
     /// Do this work on a temporary board for the request, then give what came of it and `ended`.
     case draft(OpenRequest, DraftRequest)
+    /// Add these images to the saved board of the window, to its sheet `SheetID` and only while its folder is this one.
+    case add([ImportRequest], SheetID, in: FileID, on: WindowID)
     /// Open a window for the temporary board `DraftID`, at `path`, read and followed by the watcher
-    /// `watch`, at the frame of the window `frameOf`, in front of the screen, and key only when `key`.
-    case openDraft(WindowID, DraftID, path: String, watch: WatchGeneration, frameOf: WindowID?, key: Bool)
+    /// `watch`, filling the screen the window `screenOf` is on, in front of the screen, and key only when `key`.
+    case openDraft(WindowID, DraftID, path: String, watch: WatchGeneration, screenOf: WindowID?, key: Bool)
     /// Open the window `with` for the saved board at `path`, as `openBoard` does, at the frame of the
     /// first window, whatever frame the board has, then close that window, which is no longer routing's.
     case replace(WindowID, with: WindowID, path: String, watch: WatchGeneration, key: Bool)
@@ -182,7 +192,7 @@ public struct WindowRouting: Sendable {
         var awaited: [Awaited] = []
         /// The folder the window shows while its board has no problem, or the one last found at its path:
         /// another path reaching it is the same board.
-        var folder: FolderID?
+        var folder: FileID?
         /// Whether the window has shown a reading of its board for a request.
         var presented = false
         /// The URL of the URL event the window opened for.
@@ -215,6 +225,9 @@ public struct WindowRouting: Sendable {
         let blankBoard: WindowID?
         /// How to look it up again, nil for a request whose caller looks it up itself.
         var lookup: Lookup?
+        /// The sheet the window it came from showed then, for a drop on a window that showed one, and the folder of its board.
+        var sheet: SheetID?
+        var folder: FileID?
         /// Whether the request led to work on a temporary board, which `ended` ends.
         var works = false
 
@@ -230,7 +243,7 @@ public struct WindowRouting: Sendable {
     }
 
     private var pending: [OpenRequest: Asked] = [:]
-    /// The newest request made from each window: an older one from the same window does nothing.
+    /// The newest request made from each window: an older one from the same window does nothing but add its images.
     private var newest: [WindowID: OpenRequest] = [:]
     /// Whether the blank board AppKit asked for at launch waits on URLs being looked up.
     private var untitledWaits = false
@@ -307,13 +320,39 @@ public struct WindowRouting: Sendable {
         return request
     }
 
-    /// `offer` was dropped on the window `window`, as `offer(from:)` takes it. Gives the lookup to run off the
-    /// main thread, then to give to `resolved`.
-    mutating func drop(_ offer: [OfferedItem], on window: WindowID) -> [WindowEffect] {
+    /// `offer` was dropped on the window `window`, which showed `sheet` of the board in `folder`, as `offer(from:)` takes it.
+    /// Gives the lookup to run off the main thread, then to give to `resolved`.
+    mutating func drop(_ offer: [OfferedItem], on window: WindowID, showing sheet: SheetID?, in folder: FileID?) -> [WindowEffect] {
         let request = self.offer(from: window)
         pending[request]?.lookup = .drop(offer)
+        pending[request]?.sheet = sheet
+        pending[request]?.folder = folder
         return [.lookUp(request, offer, target(of: window))]
     }
+
+    /// Whether something asked for from the window `window` is being looked up, or led to work that goes on.
+    func isAsking(_ window: WindowID) -> Bool { pending.values.contains { $0.from == window } }
+
+    /// Whether the window `window` takes what is pasted on it now: while nothing asked for from it is under way, and never in
+    /// bench mode.
+    func takesPaste(on window: WindowID) -> Bool {
+        guard !bench, !isAsking(window) else { return false }
+        return switch contents[window]?.content {
+        case .blankBoard, .board, .draft: true
+        case .problem, nil: false
+        }
+    }
+
+    /// An image was pasted on the window `window`, as `offer(from:)` takes it. With nothing to look up, it leads to work at once,
+    /// which goes on also when that window closed or made a newer request since.
+    mutating func paste(on window: WindowID) -> OpenRequest {
+        let request = offer(from: window)
+        pending[request]?.works = true
+        return request
+    }
+
+    /// The sheet the window showed when `request` was dropped on it; nil when it showed none.
+    func sheet(of request: OpenRequest) -> SheetID? { pending[request]?.sheet }
 
     /// Whether what `request` leads to is still to be looked up, or given to `resolved`.
     func awaitsLookup(_ request: OpenRequest) -> Bool { pending[request]?.works == false }
@@ -405,13 +444,13 @@ public struct WindowRouting: Sendable {
 
     /// What the request `request` leads to, looked up. `active` says whether Tack is active now, which
     /// only a request made in Tack takes the keyboard by. A request already answered, or never made,
-    /// gives nothing, and so does one from a window that closed since or made a newer request. One that
-    /// leads to work on a temporary board goes on until `ended`.
+    /// gives nothing, and so does one from a window that closed since or made a newer request, but images
+    /// are added in spite of a newer one. One that leads to work on a temporary board goes on until `ended`.
     public mutating func resolved(_ request: OpenRequest, _ resolution: Resolution, active: Bool) -> [WindowEffect] {
         guard let asked = pending[request], !asked.works else { return [] }
         pending[request] = nil
         let (from, url) = (asked.from, asked.url)
-        if let from, newest[from] != request { return [] }
+        if let from, newest[from] != request, contents[from] == nil || !resolution.addsImages { return [] }
         let key = asked.local && active
         var effects: [WindowEffect]
         switch resolution.intent {
@@ -433,19 +472,31 @@ public struct WindowRouting: Sendable {
         case .reopen(let id): effects = work(.reopen(id), for: request, asked)
         case .startDraft(let images): effects = work(.start(images), for: request, asked)
         case .addRound(let id, let images): effects = work(.add(id, images), for: request, asked)
+        case .addToBoard(let images):
+            guard let from else { preconditionFailure("\(request) adds to the board of no window") }
+            if let sheet = asked.sheet, let folder = asked.folder {
+                effects = [.add(images, sheet, in: folder, on: from)]
+            } else {
+                effects = [.refuse(.noSheetShown, on: from)]
+            }
         }
         return effects + settleLaunch()
     }
 
     /// Shows the saved board at `path`, whose folder is `folder`, nil when not known, for the request `awaited`: the window it
-    /// has reads it again and comes to the front, and one is opened when it has none, at the frame of the
+    /// has reads it again and comes to the front, and one is opened when it has none, on the screen of the
     /// blank board when the request came from it. `url` is the URL of a URL event's request. Gives that window.
     private mutating func show(
-        _ path: BoardPath, in folder: FolderID?, for awaited: Awaited, asked url: URL?, key: Bool
+        _ path: BoardPath, in folder: FileID?, for awaited: Awaited, asked url: URL?, key: Bool
     ) -> (WindowID, [WindowEffect]) {
         let watch = WatchGeneration()
+        // Another path to the folder a window shows. A folder that moved since is not that window's any more: the window
+        // reads the board at its own path.
         let sameFolder = folder.flatMap { folder in
-            windows.first { contents[$0]?.content.isSavedBoard == true && contents[$0]?.folder == folder }
+            windows.first {
+                guard let window = contents[$0], case .board(let path) = window.content, window.folder == folder else { return false }
+                return (try? folder.confirmBoard(at: path.path)) != nil
+            }
         }
         if let open = boards[path] ?? sameFolder {
             contents[open]?.watch = watch
@@ -457,8 +508,8 @@ public struct WindowRouting: Sendable {
         let id = WindowID()
         add(id, Window(content: .board(path), watch: watch, awaited: [awaited], asked: url))
         boards[path] = id
-        let frameOf = awaited.from.flatMap { contents[$0]?.content.isBlankBoard == true ? $0 : nil }
-        return (id, [.openBoard(id, path: path.path, watch: watch, frameOf: frameOf, key: key)])
+        let screenOf = awaited.from.flatMap { contents[$0]?.content.isBlankBoard == true ? $0 : nil }
+        return (id, [.openBoard(id, path: path.path, watch: watch, screenOf: screenOf, key: key)])
     }
 
     /// Shows the copy made at `board`, whose path has its links resolved, as a saved board asked for from
@@ -489,8 +540,8 @@ public struct WindowRouting: Sendable {
         let awaited = Awaited(request: request, from: asked.from, blankBoard: asked.blankBoard)
         add(window, Window(content: .draft(id), watch: watch, awaited: [awaited], asked: asked.url))
         drafts[id] = window
-        let frameOf = current ? asked.from.flatMap { contents[$0]?.content.isBlankBoard == true ? $0 : nil } : nil
-        return [.openDraft(window, id, path: path, watch: watch, frameOf: frameOf, key: current && asked.local && active)]
+        let screenOf = current ? asked.from.flatMap { contents[$0]?.content.isBlankBoard == true ? $0 : nil } : nil
+        return [.openDraft(window, id, path: path, watch: watch, screenOf: screenOf, key: current && asked.local && active)]
             + closeFailedAttempts(at: asked.url, leading: window)
     }
 

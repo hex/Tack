@@ -34,16 +34,18 @@ public enum TextureKey: Hashable, Sendable {
 
 extension BoardLayout.Placement {
     /// The texture of this panel's label, at its band's size in scene pixels; nil for a panel
-    /// without a label.
+    /// without a label. A band can be wider than a texture: the label ends where that does.
     public var labelKey: TextureKey? {
-        panel.label.map { .label(text: $0, width: Int(labelFrame.size.width), height: Int(labelFrame.size.height)) }
+        panel.label.map {
+            .label(text: $0, width: min(Int(labelFrame.size.width), PixelSize.maxSide), height: Int(labelFrame.size.height))
+        }
     }
 }
 
 /// The textures one board's window wants, from the moment it asks for one until it draws with it: one
 /// per stored image however many panels show it, and one per distinct label and band size. Making a
 /// texture gives `Pixels`, which wait for a frame to upload them as a `Texture`. Every texture stays
-/// while the board names it.
+/// while the board names it, and one of the words of a label while a label has those.
 ///
 /// Pixels made and a texture a frame has uploaded are good for any folder: a stored image's name is
 /// the digest of its bytes. A failure and a texture still being made belong to the folder they are
@@ -51,7 +53,7 @@ extension BoardLayout.Placement {
 /// again from that folder, and what the old folder gives later is dropped.
 public struct TextureLedger<Pixels, Texture> {
     public enum State {
-        case loading(from: FolderID)
+        case loading(from: FileID)
         /// Pixels made, waiting for a frame to upload them. Good for any folder, as a texture is.
         case made
         case ready(Texture)
@@ -63,8 +65,10 @@ public struct TextureLedger<Pixels, Texture> {
     private var uploads: [(key: TextureKey, pixels: Pixels)] = []
     /// The images that failed to load, one error each, in the order they failed.
     public private(set) var failures: [(key: TextureKey, error: TackError)] = []
+    /// For the bytes of each label's words, the texture made for the band with room for the most of them, the last one of those alike.
+    private var widestLabels: [[UInt8]: (key: TextureKey, texture: Texture)] = [:]
     /// The folder the board was last read from.
-    private var folderID: FolderID?
+    private var folderID: FileID?
     /// Takes the pixels the ledger lets go of without a frame uploading them.
     private let handBack: (Pixels) -> Void
 
@@ -78,6 +82,20 @@ public struct TextureLedger<Pixels, Texture> {
         states[key]
     }
 
+    /// What there is to draw as the label of `placement`, and how much larger than it was made. Until the one for its band is ready that
+    /// is one of the same words, made for another band.
+    public func label(of placement: BoardLayout.Placement) -> (texture: Texture, scale: Double, isItsOwn: Bool)? {
+        guard let key = placement.labelKey, case .label(let text, _, _) = key else { return nil }
+        switch states[key] {
+        case .ready(let texture): return (texture, 1, true)
+        // It could not be drawn.
+        case .failed: return nil
+        case .loading, .made, nil:
+            guard let widest = widestLabels[Array(text.utf8)], case .label(_, _, let height) = widest.key else { return nil }
+            return (widest.texture, placement.labelFrame.size.height / Double(height), false)
+        }
+    }
+
     public var hasPendingUploads: Bool { !uploads.isEmpty }
 
     /// Wants the image and label textures `placements` show, read from the folder `folderID` names, and
@@ -85,7 +103,7 @@ public struct TextureLedger<Pixels, Texture> {
     /// one, it also drops the textures still loading and those that failed, to make again from it; made
     /// pixels and uploaded textures stay. Returns the textures to start making from that folder, in the
     /// order of `placements`, each now loading.
-    public mutating func want(_ placements: [BoardLayout.Placement], from folderID: FolderID) -> [TextureKey] {
+    public mutating func want(_ placements: some Sequence<BoardLayout.Placement>, from folderID: FileID) -> [TextureKey] {
         let keys = placements.flatMap { placement in
             [.image(placement.panel.image)] + (placement.labelKey.map { [$0] } ?? [])
         }
@@ -103,6 +121,8 @@ public struct TextureLedger<Pixels, Texture> {
         uploads.removeAll { states[$0.key] == nil }
         dropped.forEach { handBack($0.pixels) }
         failures.removeAll { states[$0.key] == nil }
+        let words = Set(placements.compactMap { $0.panel.label.map { Array($0.utf8) } })
+        widestLabels = widestLabels.filter { words.contains($0.key) }
         var toMake: [TextureKey] = []
         for key in keys where states[key] == nil {
             states[key] = .loading(from: folderID)
@@ -114,7 +134,7 @@ public struct TextureLedger<Pixels, Texture> {
     /// Takes what making `key` from the folder `folderID` names gave: its pixels wait for an upload, or
     /// its failure stays with its error. Returns false and keeps nothing for a texture no longer loading
     /// from that folder: `want` dropped it meanwhile. Pixels it refuses go to `handBack`.
-    public mutating func made(_ key: TextureKey, from folderID: FolderID, _ result: Result<Pixels, TackError>) -> Bool {
+    public mutating func made(_ key: TextureKey, from folderID: FileID, _ result: Result<Pixels, TackError>) -> Bool {
         guard case .loading(let source) = states[key], source == folderID else {
             if case .success(let pixels) = result {
                 handBack(pixels)
@@ -152,6 +172,7 @@ public struct TextureLedger<Pixels, Texture> {
     /// a read still running gives later are refused.
     public mutating func close() {
         states = [:]
+        widestLabels = [:]
         uploads.forEach { handBack($0.pixels) }
         uploads = []
         failures = []
@@ -159,11 +180,16 @@ public struct TextureLedger<Pixels, Texture> {
 
     public mutating func ready(_ key: TextureKey, _ texture: Texture) {
         states[key] = .ready(texture)
+        guard case .label(let text, let width, let height) = key else { return }
+        // The letters are as high as the band allows, so how many fit goes by its width for its height.
+        if case .label(_, let widest, let itsHeight) = widestLabels[Array(text.utf8)]?.key, widest * height > width * itsHeight { return }
+        widestLabels[Array(text.utf8)] = (key, texture)
     }
 
     /// Fails `key`'s texture with `error`, for a frame the GPU did not finish: the texture holds no image.
-    /// A texture the board no longer names is left out. Returns whether it failed `key`.
+    /// A texture the board no longer names is left out, and stands in for no other. Returns whether it failed `key`.
     public mutating func uploadFailed(_ key: TextureKey, _ error: TackError) -> Bool {
+        if case .label(let text, _, _) = key, widestLabels[Array(text.utf8)]?.key == key { widestLabels[Array(text.utf8)] = nil }
         guard case .ready = states[key] else { return false }
         states[key] = .failed(error)
         failures.append((key, error))

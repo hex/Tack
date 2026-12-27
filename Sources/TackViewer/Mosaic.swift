@@ -15,6 +15,14 @@ public enum Mosaic {
         return glyph.map { CGRect(x: ($0.x - 172) / 680, y: ($0.y - 172) / 680, width: $0.width / 680, height: $0.height / 680) }
     }()
 
+    /// Of the tiles in the icon, as a fraction of its side.
+    public static let cornerRadius = 20.0 / 680
+
+    /// How opaque the white of `tile`, one of the icon's, is at its top and at its bottom.
+    public static func shade(of tile: CGRect) -> (top: Double, bottom: Double) {
+        (0.25 - 0.1 * tile.minY, 0.15 - 0.07 * tile.minY)
+    }
+
     /// The place of one dragged image, and the tiles that fill it.
     public struct Slot: Equatable, Sendable {
         public let frame: CGRect

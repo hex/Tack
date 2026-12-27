@@ -1,7 +1,8 @@
 import CoreGraphics
 import Foundation
 import ImageIO
-import TackCore
+@testable import TackCore
+@testable import TackViewer
 import Testing
 import UniformTypeIdentifiers
 
@@ -154,7 +155,7 @@ private func expectSuccess(_ result: CommandResult, sourceLocation: SourceLocati
     #expect(result.stdout.hasSuffix("\n"), sourceLocation: sourceLocation)
     let receipt = try #require(
         try JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: Any], sourceLocation: sourceLocation)
-    #expect(receipt.keys.sorted() == ["board", "height", "output", "revision", "width"], sourceLocation: sourceLocation)
+    #expect(receipt.keys.sorted() == ["board", "height", "output", "revision", "sheet", "width"], sourceLocation: sourceLocation)
     return try result.output(ExportOutput.self)
 }
 
@@ -208,7 +209,7 @@ func exportRefusesBadBoards() throws {
     try #require(try tack("new", "noimages.tack", in: folder).status == 0)
     try FileManager.default.removeItem(atPath: folder.path("noimages.tack/images"))
     try #require(try tack("new", "format.tack", in: folder).status == 0)
-    try Data(#"{"format":3,"revision":0,"rounds":[]}"#.utf8).write(to: URL(fileURLWithPath: folder.path("format.tack/board.json")))
+    try Data(#"{"format":4,"revision":0,"rounds":[]}"#.utf8).write(to: URL(fileURLWithPath: folder.path("format.tack/board.json")))
     try #require(try tack("new", "notjson.tack", in: folder).status == 0)
     try Data(#"{"format":1,"#.utf8).write(to: URL(fileURLWithPath: folder.path("notjson.tack/board.json")))
     try #require(try tack("new", "plain.tack", in: folder).status == 0)
@@ -231,7 +232,7 @@ func exportRefusesBadBoards() throws {
     let refusals: [(board: String, code: String, message: String)] = [
         ("missing.tack", "board-not-found", "no board at \(folder.path("missing.tack"))"),
         ("noimages.tack", "not-a-board", "\(folder.path("noimages.tack")) is not a board: it has no images folder"),
-        ("format.tack", "unsupported-format", "\(folder.path("format.tack/board.json")) has format 3; this version of Tack reads format 2 only"),
+        ("format.tack", "unsupported-format", "\(folder.path("format.tack/board.json")) has format 4; this version of Tack reads formats 2 and 3 only"),
         ("notjson.tack", "malformed-board", notJSONMessage),
         ("plain", "board-name", "a board's name must end in .tack, got \(folder.path("plain"))"),
         ("x.tack", "board-name", "a board's name must end in .tack, got \(folder.path("B.board"))"),
@@ -560,6 +561,70 @@ func exportDrawsLabels() throws {
     #expect(thin.pixels(x: 0, y: 0, width: 1, height: 48) == Array(repeating: .canvas, count: 48))
 }
 
+@Test("A confirmed export replaces one regular file and leaves a reader of the old file on its original bytes")
+func exportReplacesConfirmedFile() throws {
+    let folder = try TemporaryFolder()
+    try writePixels(folder.path("red.png"), width: 100, height: 60) { _, _ in .red }
+    try makeBoard("b.tack", columns: 1, images: ["red.png"], in: folder)
+    let board = try BoardFolder.open(at: folder.url.appending(path: "b.tack"))
+    let output = folder.url.appending(path: "out.png")
+    try writePixels(output.filePath, width: 10, height: 10) { _, _ in .blue }
+    let old = try Data(contentsOf: output)
+    let reader = try FileHandle(forReadingFrom: output)
+    defer { try? reader.close() }
+    let choice = try #require(PNGReplacement(at: output))
+    let selection = ExportSelection.board(width: ExportWidth(100)!)
+    let taken = TackError.outputExists(output: output.filePath)
+    #expect(throws: taken) { try board.export(selection, drawingMarks: true, to: output) }
+    _ = try board.export(selection, drawingMarks: true, to: output, replacing: choice)
+    #expect(try reader.readToEnd() == old)
+    let png = try DecodedPNG(output.filePath)
+    #expect(png[50, 78] == .red)
+    let bytes = try Data(contentsOf: output)
+    #expect(throws: taken) { try board.export(selection, drawingMarks: true, to: output, replacing: choice) }
+    #expect(try Data(contentsOf: output) == bytes)
+
+    let other = folder.url.appending(path: "other.png")
+    let current = try #require(PNGReplacement(at: output))
+    try FileManager.default.moveItem(at: output, to: other)
+    try #require(symlink("other.png", output.filePath) == 0)
+    #expect(PNGReplacement(at: output) == nil)
+    #expect(throws: taken) { try board.export(selection, drawingMarks: true, to: output, replacing: current) }
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: output.filePath) == "other.png")
+    try FileManager.default.removeItem(at: output)
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+    #expect(PNGReplacement(at: output) == nil)
+    #expect(throws: taken) { try board.export(selection, drawingMarks: true, to: output, replacing: current) }
+    #expect(try listing(output.filePath) == [])
+    #expect(try Data(contentsOf: other) == bytes)
+}
+
+@Test("A board missing at the last check leaves the previous PNG and no temporary file")
+func exportKeepsFileWhenBoardDisappears() throws {
+    let folder = try TemporaryFolder()
+    let output = folder.url.appending(path: "out.png")
+    try writePixels(output.filePath, width: 10, height: 10) { _, _ in .blue }
+    let old = try Data(contentsOf: output)
+    let choice = try #require(PNGReplacement(at: output))
+    let input = folder.url.appending(path: "red.png")
+    try writePixels(input.filePath, width: 10, height: 10) { _, _ in .red }
+    let source = try #require(CGImageSourceCreateWithURL(input as CFURL, nil))
+    let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let board = folder.url.appending(path: "b.tack", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: board, withIntermediateDirectories: false)
+    var info = stat()
+    try #require(stat(board.filePath, &info) == 0)
+    let id = FileID(info)
+    try FileManager.default.removeItem(at: board)
+    #expect(throws: TackError.boardNotFound(path: board.filePath)) {
+        try withOutputFolder(output) { destination throws(TackError) in
+            try destination.publish(image, board: id, path: board.filePath, replacing: choice)
+        }
+    }
+    #expect(try Data(contentsOf: output) == old)
+    #expect(try listing(folder.url.filePath) == ["out.png", "red.png"])
+}
+
 @Test("export writes only outside the board, never over an existing entry, and when two exports race for one output exactly one writes it")
 func exportPublishesOutsideTheBoard() throws {
     let folder = try TemporaryFolder()
@@ -625,11 +690,11 @@ private func makeBoardWithTheMostColumns(in folder: TemporaryFolder) throws {
     try writePixels(folder.path("red.png"), width: 100, height: 60) { _, _ in .red }
     try makeBoard("b.tack", columns: 1, images: ["red.png"], in: folder)
     let file = folder.path("b.tack/board.json")
-    var document = try #require(try JSONSerialization.jsonObject(with: fileBytes(file)) as? [String: Any])
-    var rounds = try #require(document["rounds"] as? [[String: Any]])
+    var stored = try StoredBoard(file)
+    var rounds = try #require(stored.sheet["rounds"] as? [[String: Any]])
     rounds[0]["columns"] = Int.max
-    document["rounds"] = rounds
-    try JSONSerialization.data(withJSONObject: document).write(to: URL(fileURLWithPath: file))
+    stored.sheet["rounds"] = rounds
+    try stored.json().write(to: URL(fileURLWithPath: file))
 }
 
 @Test("list lays out a round whose columns is the largest 64-bit integer as one row")
@@ -869,13 +934,60 @@ func exportRefusesMarksTooLargeToDraw(width: Double, shown: String) throws {
 /// `folder` holds, each green and with an id of its own, so that none passes the checks mark makes.
 private func storeLines(_ lines: [[String: Any]], in folder: TemporaryFolder) throws {
     let file = folder.path("b.tack/board.json")
-    var document = try #require(try JSONSerialization.jsonObject(with: fileBytes(file)) as? [String: Any])
-    var marks = try #require(document["marks"] as? [[String: Any]])
+    var stored = try StoredBoard(file)
+    var marks = try #require(stored.sheet["marks"] as? [[String: Any]])
     marks += lines.map { line in
         line.merging(["id": "m-" + UUID().uuidString.lowercased(), "type": "line", "color": "#00ff00"]) { value, _ in value }
     }
-    document["marks"] = marks
-    try JSONSerialization.data(withJSONObject: document).write(to: URL(fileURLWithPath: file))
+    stored.sheet["marks"] = marks
+    try stored.json().write(to: URL(fileURLWithPath: file))
+}
+
+@Test("A line on the board keeps its place, and a PNG of the board its size, when the only picture under it is taken off: the board takes marks up to where it reached, also read again, and is as small as its pictures once the line is gone")
+func inkKeepsItsBoardWithoutPictures() throws {
+    let folder = try TemporaryFolder()
+    try writeImage(folder.path("a.png"), width: 200, height: 100)
+    let line = "m-00000000-0000-4000-8000-000000000001"
+    func batch(_ name: String, _ revision: Int, _ op: String) throws {
+        try Data(#"{"revision": \#(revision), "ops": [\#(op)]}"#.utf8).write(to: folder.url.appending(path: name))
+    }
+    try batch("line.json", 1, #"{"op": "create", "id": "\#(line)", "on": "board", "type": "line", "from": [1, 1], "to": [190, 140]}"#)
+    for arguments in [["new", "b.tack"], ["add", "b.tack", "a.png"], ["mark", "b.tack", "line.json"]] {
+        try #require(try tack(arguments, in: folder).status == 0)
+    }
+    let board = try BoardFolder.open(at: folder.url.appending(path: "b.tack"))
+    let sheet = try board.read().sheets[0]
+    _ = try board.make(.taking(try #require(SheetPieces([sheet.rounds[0].panels[0].id], of: sheet))))
+
+    let left = try BoardFolder.open(at: folder.url.appending(path: "b.tack")).read().sheets[0]
+    #expect(left.rounds.isEmpty && left.marks == sheet.marks && left.minimumSize == SheetSize(width: 200, height: 148))
+    try #require(try tack("export", "b.tack", "--width", "200", "ink.png", in: folder).status == 0)
+    let png = try #require(CGImageSourceCreateWithURL(folder.url.appending(path: "ink.png") as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+    #expect(png.width == 200 && png.height == 148)
+
+    try batch("dot.json", 3, #"{"op": "create", "on": "board", "type": "rect", "from": [180, 130], "to": [190, 140]}"#)
+    try #require(try tack("mark", "b.tack", "dot.json", in: folder).status == 0)
+    let ids = try board.read().sheets[0].marks.map { #"{"op": "delete", "id": "\#($0.id)"}"# }
+    try batch("clear.json", 4, ids.joined(separator: ", "))
+    try #require(try tack("mark", "b.tack", "clear.json", in: folder).status == 0)
+    #expect(try board.read().sheets[0].minimumSize == .zero)
+}
+
+@Test("A sheet with ink alone is exported at the size it keeps, up to the largest there is, with a height worked out exactly: a square stays one, asked for at a width or at most at it")
+func exportOfTheLargestSheetIsSquare() throws {
+    let folder = try TemporaryFolder()
+    try #require(try tack("new", "b.tack", in: folder).status == 0)
+    try storeLines([["from": [1, 1], "to": [9_007_199_254_740_990, 9_007_199_254_740_990], "width": 10]], in: folder)
+    let file = folder.path("b.tack/board.json")
+    var stored = try StoredBoard(file)
+    stored.sheet["minimumSize"] = [9_007_199_254_740_991, 9_007_199_254_740_991]
+    try stored.json().write(to: URL(filePath: file))
+    let board = try BoardFolder.open(at: folder.url.appending(path: "b.tack"))
+    let width = try #require(ExportWidth(1024))
+    for (name, selection) in [("at.png", ExportSelection.board(width: width)), ("upTo.png", .boardUpTo(width: width))] {
+        let receipt = try board.export(selection, drawingMarks: true, to: folder.url.appending(path: name))
+        #expect(receipt.width == 1024 && receipt.height == 1024)
+    }
 }
 
 @Test("A mark whose points grown by its width miss the output draws nothing and does not refuse the export, however far past 4194304 px it lies, and a stroke from outside an image still draws in it: both forms match the board without the far marks")
@@ -926,13 +1038,13 @@ func storedOverflowingNoteStillExports() throws {
     let folder = try TemporaryFolder()
     let (red, _) = try makePair(in: folder)
     let file = folder.path("b.tack/board.json")
-    var document = try #require(try JSONSerialization.jsonObject(with: fileBytes(file)) as? [String: Any])
+    var stored = try StoredBoard(file)
     let note: [String: Any] = [
         "id": "m-00000000-0000-4000-8000-000000000001", "on": red, "type": "note",
         "at": [90, 50], "text": "A", "width": 60, "size": 10, "color": "#1a1a1a", "fill": "#ffe27a",
     ]
-    document["marks"] = [note]
-    let before = try JSONSerialization.data(withJSONObject: document)
+    stored.sheet["marks"] = [note]
+    let before = try stored.json()
     try before.write(to: URL(fileURLWithPath: file))
     let listed = try tack("list", "b.tack", in: folder)
     try #require(listed.status == 0, "\(listed.stderr)")
@@ -945,4 +1057,57 @@ func storedOverflowingNoteStillExports() throws {
     #expect(board[99, 100] == .yellow)
     #expect(board[101, 100] == .canvas)
     #expect(try fileBytes(file) == before)
+}
+
+@Test("A red line on the second of two white pictures that goes onto the background is red at (20,20) of that picture as before, until the pictures change places: then it is no longer on it. One left on the picture goes along")
+func retargetedLineStaysOnTheSheet() throws {
+    let folder = try TemporaryFolder()
+    try writePixels(folder.path("a.png"), width: 200, height: 100) { _, _ in RGBA(255, 255, 255) }
+    for arguments in [["new", "b.tack"], ["add", "b.tack", "-c", "2", "a.png=A", "a.png=B"], ["add", "b.tack", "--new-sheet", "Y", "-c", "2", "a.png=A", "a.png=B"]] {
+        try #require(try tack(arguments, in: folder).status == 0)
+    }
+    let board = URL(filePath: folder.path("b.tack"))
+    func onDisk() throws -> Board { try BoardFolder.open(at: board).read() }
+    func run(_ command: String, on sheet: String, _ op: [String: Any]) throws {
+        try JSONSerialization.data(withJSONObject: ["revision": try onDisk().revision.value, "ops": [op]] as [String: Any])
+            .write(to: folder.url.appending(path: "batch.json"))
+        let result = try tack(command, "b.tack", "--sheet", sheet, "batch.json", in: folder)
+        try #require(result.status == 0, "\(result.stderr)")
+    }
+    let second = try onDisk().sheets.map { $0.rounds[0].panels[1].id }
+    var exports = 0
+    func pixels() throws -> [RGBA] {
+        try second.enumerated().map { index, picture in
+            exports += 1
+            let name = "out-\(exports).png"
+            _ = try export(["b.tack", "--sheet", ["Sheet 1", "Y"][index], "--panel", picture.rawValue, name], in: folder)
+            return try DecodedPNG(folder.path(name))[20, 20]
+        }
+    }
+    for (sheet, picture) in zip(["Sheet 1", "Y"], second) {
+        try run("mark", on: sheet, [
+            "op": "create", "type": "line", "on": picture.rawValue, "from": [10, 20], "to": [30, 20], "width": 4, "color": "#ff0000",
+        ])
+    }
+    #expect(try pixels() == [.red, .red])
+
+    var (status, selection, drawing) = (BoardStatus(), BoardSelection(), StrokeDrawing())
+    _ = status.apply(.success(try readSnapshot(board.filePath)))
+    drawing.read(status.shownSheet, of: status.shown, isInDoubt: false, selection: &selection)
+    let isTyped = drawing.edit(try #require(status.shownSheet?.marks.first).id)
+    #expect(isTyped)
+    try drawing.retarget(to: nil)
+    guard case .write(let change, let identity) = drawing.apply(), case .write(let edit) = BoardEditing().mark(change, in: identity),
+          case .success = EditWrite(edit, on: board, in: WindowID()).perform().outcome else {
+        Issue.record("the line was not written")
+        return
+    }
+    #expect(try pixels() == [.red, .red])
+    for (index, sheet) in ["Sheet 1", "Y"].enumerated() {
+        let round = try onDisk().sheets[index].rounds[0]
+        try run("edit", on: sheet, [
+            "op": "insert", "panels": [second[index].rawValue], "round": round.id.rawValue, "before": round.panels[0].id.rawValue,
+        ])
+    }
+    #expect(try pixels() == [RGBA(255, 255, 255), .red])
 }

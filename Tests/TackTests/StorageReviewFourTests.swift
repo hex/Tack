@@ -927,8 +927,8 @@ private func boardCopiedToVolumeRefusesAdds(_ volume: String, format: String) th
     try #require(root >= 0)
     defer { close(root) }
     // A round the board already has is given back without an import, after its thumbnails are written.
-    #expect(throws: refusal) { try folder.addRound([second], columns: try #require(ColumnCount(1)), id: first.round.id, in: root, recording: nil) }
-    #expect(throws: refusal) { try folder.addRound([second], columns: try #require(ColumnCount(1)), id: .generate(), in: root, recording: nil) }
+    #expect(throws: refusal) { try folder.addRound([second], columns: try #require(ColumnCount(1)), id: first.round.id, to: .sheet(.only), in: root, recording: nil) }
+    #expect(throws: refusal) { try folder.addRound([second], columns: try #require(ColumnCount(1)), id: .generate(), to: .sheet(.only), in: root, recording: nil) }
     try unchanged("add through the board's folder")
     let command = try tack("add", path, fixture.folder.path("b.png"), in: fixture.folder)
     #expect(command == CommandResult(status: 1, stdout: "", stderr: errorLine("unsupported-volume", refusal.message)))

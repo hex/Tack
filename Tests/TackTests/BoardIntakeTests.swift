@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 @testable import TackCore
-import TackViewer
+@testable import TackViewer
 import Testing
 
 /// `path` with links resolved, as realpath(3) gives it.
@@ -38,7 +38,7 @@ private struct IntakeFixture {
     }
 }
 
-@Test("A lone board, through a link or not, opens at its real path, looked up again on each call; images start a temporary board on the blank board and add a round on a temporary board, in the order given with repeats and names kept as they are; a saved board refuses them")
+@Test("A lone board, through a link or not, opens at its real path, looked up again on each call; images start a temporary board on the blank board and add a round on a temporary board, in the order given with repeats and names kept as they are, and so on a saved board")
 func boardRoutes() throws {
     let fixture = try IntakeFixture()
     let before = try fixture.boardFiles.map(fileBytes)
@@ -75,13 +75,30 @@ func boardRoutes() throws {
     ]
     #expect(BoardIntake.classify(images.map { .url($0) }, on: .blankBoard, drafts: fixture.drafts) == .startDraft(requests))
     #expect(BoardIntake.classify(images.map { .url($0) }, on: .draft(fixture.draft.id), drafts: fixture.drafts) == .addRound(to: fixture.draft.id, requests))
-    #expect(BoardIntake.classify(images.map { .url($0) }, on: .savedBoard, drafts: fixture.drafts) == .refused(.savedReadOnly))
+    #expect(BoardIntake.classify(images.map { .url($0) }, on: .savedBoard, drafts: fixture.drafts) == .addToBoard(requests))
     for target in [DropTarget.blankBoard, .draft(fixture.draft.id), .savedBoard] {
         #expect(BoardIntake.classify([], on: target, drafts: fixture.drafts) == .refused(.filesOnly))
     }
 
     #expect(try fixture.boardFiles.map(fileBytes) == before)
     #expect(try listing(fixture.store.root.filePath) == [fixture.draft.id.rawValue])
+}
+
+@Test("What a drag over a saved board says and what the drop does agree: two images are taken as one round, a board with an image is not, and neither changes the board")
+func imagesOverASavedBoard() throws {
+    let fixture = try IntakeFixture()
+    let before = try fixture.boardFiles.map(fileBytes)
+    let images = [fixture.url("B.png"), fixture.url("a=b.png")]
+    let offer = images.map { OfferedItem.url($0) }
+    #expect(DropHint(offer, over: .savedBoard) == DropHint(text: "Add as New Round", takes: true))
+    #expect(DropHint(offer, over: .savedBoard).images(in: offer) == 2)
+    #expect(BoardIntake.classify(offer, on: .savedBoard, drafts: fixture.drafts)
+        == .addToBoard(images.map { ImportRequest(source: $0, label: nil) }))
+
+    let mixed = [offer[0], .url(fixture.url("A.tack"))]
+    #expect(DropHint(mixed, over: .savedBoard) == DropHint(text: "Drop one board by itself, or drop images together.", takes: false))
+    #expect(BoardIntake.classify(mixed, on: .savedBoard, drafts: fixture.drafts) == .refused(.oneBoardOnly))
+    #expect(try fixture.boardFiles.map(fileBytes) == before)
 }
 
 @Test("A board inside the store of temporary boards is never a saved board: a temporary board this process holds is shown again, one another copy of Tack holds is busy, one nobody holds is reopened, looked up without being kept, unless nothing was ever added to it or the store cannot take it, and anything else in the store is refused; the store is left as it was")

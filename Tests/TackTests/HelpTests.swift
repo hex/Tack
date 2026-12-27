@@ -5,16 +5,20 @@ import Testing
 func commandHelp() throws {
     let folder = try TemporaryFolder()
     let cases = [
-        ("new", "usage: tack new <board.tack>"),
-        ("add", "usage: tack add <board.tack> [-c columns] <image[=Label]>..."),
-        ("list", "usage: tack list <board.tack>"),
-        ("mark", "usage: tack mark <board.tack> <batch.json|->"),
-        ("open", "usage: tack open <board.tack>"),
-        ("export", "usage: tack export <board.tack> --width N|--panel ID [--no-marks] <output.png>"),
+        ("new", "usage: tack new <board.tack> [--sheet NAME]"),
+        ("add", "usage: tack add <board.tack> [--sheet NAME|--sheet-id ID|--new-sheet NAME] [-c columns] <image[=Label]>..."),
+        ("list", "usage: tack list <board.tack> [--sheet NAME|--sheet-id ID]"),
+        ("comments", "usage: tack comments <board.tack> [--crop N <output.png>]"),
+        ("mark", "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->"),
+        ("edit", "usage: tack edit <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->"),
+        ("wait", "usage: tack wait <board.tack> [--timeout SECONDS|--replay N]"),
+        ("done", "usage: tack done <board.tack> <batch.json|->"),
+        ("open", "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID]"),
+        ("export", "usage: tack export <board.tack> [--sheet NAME|--sheet-id ID] --width N|--panel ID [--no-marks] <output.png>"),
     ]
     let root = try tack("--help", in: folder)
     #expect(root.status == 0 && root.stderr.isEmpty)
-    #expect(root.stdout.hasPrefix("usage: tack new|add|list|mark|open|export <board.tack> ...\n"))
+    #expect(root.stdout.hasPrefix("usage: tack new|add|list|comments|mark|edit|wait|done|open|export <board.tack> ...\n"))
     #expect(root.stdout.contains("Start with tack list <board.tack>"))
     #expect(try tack("unknown", "--help", in: folder) == root)
     for (verb, usage) in cases {
@@ -64,6 +68,25 @@ func markHelpExample() throws {
         #expect(listed.marks.map(\.on) == [added.panels[0].id])
         #expect(listed.marks.map(\.type) == ["arrow"])
     }
+}
+
+@Test("The edit help example works verbatim on the board tack add --help makes, and labels its first picture")
+func editHelpExample() throws {
+    let folder = try TemporaryFolder()
+    let help = try tack("edit", "--help", in: folder).stdout
+    let start = try #require(help.range(of: "tack list review.tack | jq"))
+    let end = try #require(help[start.lowerBound...].range(of: "| tack edit review.tack -\n"))
+    try writeImage(folder.path("today.png"), width: 80, height: 40)
+    try writeImage(folder.path("other.png"), width: 200, height: 100, shade: 1)
+    for arguments in [["new", "review.tack"], ["add", "review.tack", "today.png=A Today", "other.png=B Other"]] {
+        try #require(try tack(arguments, in: folder).status == 0)
+    }
+    let commands = URL(filePath: productPath("tack")).deletingLastPathComponent().path(percentEncoded: false)
+    let script = "PATH=\"$1:$PATH\"\n" + help[start.lowerBound..<end.upperBound]
+    let result = try RunningCommand("/bin/sh", ["-c", script, "sh", commands], in: folder).finish()
+    #expect(result.status == 0 && result.stderr == "", "\(result.stderr)")
+    let listed = try tack("list", "review.tack", in: folder).output(ListOutput.self)
+    #expect(listed.revision == 2 && listed.rounds[0].panels.map(\.label) == ["A Proof", "B Other"])
 }
 
 private struct MarkedBoard: Decodable {

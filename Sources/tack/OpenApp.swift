@@ -23,17 +23,21 @@ func enclosingApp() throws(TackError) -> String {
     return app.filePath
 }
 
-/// The variables that start the app's bench mode, passed on to the app when they are set here.
-let benchVariables = ["TACK_BENCH", "TACK_BENCH_LOG"]
-
-/// Asks Launch Services, through /usr/bin/open, to open `board` with the app at `app`, without
-/// bringing the app to the front. The bench variables reach the app only when it starts: an app
-/// already running keeps its own environment.
+/// Shows `board` in the app at `app` without bringing the app to the front: the app takes the board
+/// itself when it runs and answers, and otherwise Launch Services, through /usr/bin/open, opens the
+/// board with it. The bench variables are passed on that way, and reach the app only when it starts:
+/// an app already running keeps its own environment.
 func openInBackground(_ board: String, with app: String) throws(TackError) {
+    let environment = ProcessInfo.processInfo.environment
+    // A running app is asked first, since macOS makes an app the front one when an open through Launch
+    // Services reaches it while its window lies over a window of the front app.
+    let taken = DirectOpen.isTaken(environment: environment) {
+        DirectOpen.address(ofAppAt: app).map { DirectOpen.send(board, to: $0) } ?? false
+    }
+    if taken { return }
     let process = Process()
     process.executableURL = URL(filePath: "/usr/bin/open")
-    let environment = ProcessInfo.processInfo.environment
-    let passed = benchVariables.flatMap { name in environment[name].map { ["--env", "\(name)=\($0)"] } ?? [] }
+    let passed = DirectOpen.benchVariables.flatMap { name in environment[name].map { ["--env", "\(name)=\($0)"] } ?? [] }
     process.arguments = ["-g"] + passed + ["-a", app, board]
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = FileHandle.nullDevice

@@ -36,9 +36,15 @@ final class MarkTiles {
         overlay.hasPendingUploads
     }
 
-    /// Takes the board the window shows now; see `MarkOverlay.accept`.
-    func accept(_ snapshot: BoardSnapshot, fit: Bool) -> ShowAction {
-        let action = overlay.accept(snapshot, fit: fit)
+    /// The number of the set of marks accepted last, and whether it is still painted or uploaded.
+    var expected: Int? { overlay.expected }
+    var isInkComing: Bool { overlay.isInkComing }
+
+    /// Takes the sheet the window shows now; see `MarkOverlay.accept`.
+    func accept(
+        _ sheet: BoardSheet, of snapshot: BoardSnapshot, fit: Bool, hiding hidden: Set<MarkID>, movingInk: Bool
+    ) -> ShowAction {
+        let action = overlay.accept(sheet, of: snapshot, fit: fit, hiding: hidden, movingInk: movingInk)
         lanes.keep(live: overlay.liveGenerations)
         return action
     }

@@ -1,11 +1,18 @@
 import AppKit
 import TackViewer
 
-/// Says that a board is temporary, for glass over it, with Save… and a menu of the other commands on it.
+/// Says that a board is temporary, for its window's title row, with Save… and a menu of the other commands on it.
 @MainActor
 final class TemporaryPill: NSStackView {
     private let id: WindowID
     private let coordinator: AppCoordinator
+    private let words = NSTextField(labelWithString: "Temporary board")
+    /// How wide it is with its words.
+    private(set) lazy var wholeWidth = fittingSize.width
+    /// Whether it leaves its words out. Assistive technology has them all the same.
+    var isBrief = false {
+        didSet { if isBrief != oldValue { words.isHidden = isBrief } }
+    }
 
     init(save: ActionButton, id: WindowID, coordinator: AppCoordinator) {
         self.id = id
@@ -13,15 +20,17 @@ final class TemporaryPill: NSStackView {
         super.init(frame: .zero)
         let dot = NSView()
         dot.wantsLayer = true
-        dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        dot.layer?.backgroundColor = NSColor.systemOrange.inDarkWindow
         dot.layer?.cornerRadius = 4
-        let name = NSTextField(labelWithString: "Temporary board")
-        name.font = .systemFont(ofSize: 13, weight: .medium)
-        name.isSelectable = true
+        words.font = .systemFont(ofSize: 13, weight: .medium)
+        words.isSelectable = true
         save.makeCapsule()
         save.bezelColor = .systemBlue
-        for view in [dot, name, save, moreButton()] { addArrangedSubview(view) }
+        for view in [dot, words, save, moreButton()] { addArrangedSubview(view) }
         spacing = 8
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(words.stringValue)
         NSLayoutConstraint.activate([
             dot.widthAnchor.constraint(equalToConstant: 8),
             dot.heightAnchor.constraint(equalToConstant: 8),
@@ -34,11 +43,12 @@ final class TemporaryPill: NSStackView {
     }
 
     private func moreButton() -> NSPopUpButton {
-        let more = NSPopUpButton(frame: .zero, pullsDown: true)
+        let more = HoverPopUpButton(frame: .zero, pullsDown: true)
         more.isBordered = false
         (more.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         more.toolTip = "More choices"
-        more.setAccessibilityLabel("More choices")
+        // Assistive technology is shown a button's cell, not its view.
+        more.cell?.setAccessibilityLabel("More choices")
         // The first item is the button's own face.
         more.addItem(withTitle: "")
         more.lastItem?.image = PanelArt.symbol("ellipsis")

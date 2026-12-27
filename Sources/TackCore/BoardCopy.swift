@@ -211,13 +211,10 @@ final class StagedCopy {
         close(staging)
     }
 
-    /// Writes the copy's files: each image `source`'s board names, once, then board.json; reads the
+    /// Writes the copy's files: each image `source`'s board names, its comments included, once, then board.json; reads the
     /// copy back and compares it with that board; flushes what it wrote.
     private func build(_ source: CopySource) throws(DraftStoreError) {
-        var copied: Set<ImageRef> = []
-        for panel in source.board.rounds.flatMap(\.panels) where copied.insert(panel.image).inserted {
-            try copyImage(panel.image, from: source)
-        }
+        for image in source.board.images { try copyImage(image, from: source) }
         let boardFile = "\(boardPath)/board.json"
         try tack { () throws(TackError) in _ = try writeNewFile("board.json", in: board, path: boardFile, contents: BoardFile.encode(source.board)) }
         var info = stat()

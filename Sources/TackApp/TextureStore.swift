@@ -9,11 +9,12 @@ import Synchronization
 /// its image's thumbnail, 256 pixels on its longest side, and its label while the board names them:
 /// `TextureLedger` keeps what each is waiting for. A thumbnail's read holds one of the window's read
 /// slots until its pixels are gone. A panel whose size on screen needs more holds one larger level of
-/// its image, 512, 1024 or full, from a pool every window shares under one cap.
+/// its image, 512, 1024 or full, from a pool every window shares under one cap. One that shows a part of
+/// its image holds a level of that part alone.
 @MainActor
 final class TextureStore {
     typealias State = TextureLedger<MadePixels, any MTLTexture>.State
-    typealias Details = DetailPool<FolderID, StagedPixels, any MTLTexture>
+    typealias Details = DetailPool<FileID, StagedPixels, any MTLTexture>
     typealias Reads = ReadSlots<ImageRef>
 
     /// The threads decoding images and rasterising labels.
@@ -61,7 +62,7 @@ final class TextureStore {
     /// The size of each image the board last laid out shows, for the reads waiting for a slot.
     private var imageSizes: [ImageRef: PixelSize] = [:]
     /// The folder the board was last read from.
-    private var folderID: FolderID?
+    private var folderID: FileID?
     private var folder: BoardFolder?
     private let owner: Details.Owner
     /// Whether each larger level asked for and not yet decoded is still wanted.
@@ -112,9 +113,14 @@ final class TextureStore {
         ledger.state(of: key)
     }
 
-    /// The highest level above its thumbnail that `image` is held at, if any.
-    func detail(_ image: ImageRef) -> (level: ImageLevel, texture: any MTLTexture)? {
-        Self.details.best(owner: owner, image: image)
+    /// What there is to draw as the label of `placement`, as the ledger has it.
+    func label(of placement: BoardLayout.Placement) -> (texture: any MTLTexture, scale: Double, isItsOwn: Bool)? {
+        ledger.label(of: placement)
+    }
+
+    /// The highest level that `source` is held at by itself, if any: of a whole image one above its thumbnail.
+    func detail(_ source: PictureSource) -> (level: ImageLevel, texture: any MTLTexture)? {
+        Self.details.best(owner: owner, image: source.image, crop: source.crop)
     }
 
     var hasPendingUploads: Bool {
@@ -125,9 +131,11 @@ final class TextureStore {
     /// back as frames complete.
     private(set) var waitsForRoom = false
 
-    /// The images that failed to load, thumbnails first, one error each, in the order they failed.
+    /// The images of the sheet shown that failed to load, thumbnails first, one error each, in the order they failed.
     var failures: [TackError] {
-        windowFailures(thumbnails: ledger.failures, levels: Self.details.failures(owner: owner))
+        // The pool still knows the levels that failed on the sheets shown before.
+        windowFailures(
+            thumbnails: ledger.failures, levels: Self.details.failures(owner: owner).filter { imageSizes[$0.image] != nil })
     }
 
     /// Starts making the thumbnails and labels `placements` show that are not loaded or loading, in
@@ -234,7 +242,7 @@ final class TextureStore {
     /// here.
     private func read(
         _ grant: Reads.Grant, gave result: Result<(pixels: StagedPixels, source: ThumbnailSource), TackError>?,
-        from folderID: FolderID
+        from folderID: FileID
     ) {
         defer { startGranted() }
         // A read withdrawn after its grant may have read a file that has changed since.
@@ -292,11 +300,11 @@ final class TextureStore {
             detailFlags[key] = flag
             let path = folder.path(of: key.image)
             let size = sizes[key.image]!
-            let side = Self.longestSide(key.level, of: size)
+            let side = Self.longestSide(key.level, of: key.crop.map { max($0.width, $0.height) } ?? max(size.width, size.height))
             let operation = BlockOperation { [weak self] in
                 let decoded: Details.Decoded = if flag.isWanted {
                     signposter.withIntervalSignpost("decode", id: signposter.makeSignpostID(), "\(path, privacy: .public) \(side.map(String.init) ?? "full", privacy: .public)") {
-                        switch decodeImage(atPath: path, size: size, longestSide: side, device: device) {
+                        switch decodeImage(atPath: path, size: size, crop: key.crop, longestSide: side, device: device) {
                         case .success(let pixels): .pixels(pixels)
                         case .failure(let error): .failed(error)
                         }
@@ -342,7 +350,7 @@ final class TextureStore {
 
     /// Takes what making `key` gave; `source` says where a thumbnail's pixels came from.
     private func made(
-        _ key: TextureKey, from folderID: FolderID, _ result: Result<MadePixels, TackError>, source: ThumbnailSource?
+        _ key: TextureKey, from folderID: FileID, _ result: Result<MadePixels, TackError>, source: ThumbnailSource?
     ) {
         // A texture dropped by `load` while its pixels were made is not wanted any more.
         if ledger.made(key, from: folderID, result) {
@@ -462,9 +470,9 @@ final class TextureStore {
         return DetailBytes(texture: texture, staging: size.width * size.height * 4)
     }
 
-    /// The longest side to decode `level` of an image of `size` pixels at; nil for the full image.
-    private static func longestSide(_ level: ImageLevel, of size: PixelSize) -> Int? {
-        level == .full ? nil : level.longestSide(ofImage: max(size.width, size.height))
+    /// The longest side to decode `level` at, of pixels whose longest side is `longest`; nil for all of them.
+    private static func longestSide(_ level: ImageLevel, of longest: Int) -> Int? {
+        level == .full ? nil : level.longestSide(ofImage: longest)
     }
 }
 

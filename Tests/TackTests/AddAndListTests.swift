@@ -93,6 +93,19 @@ func labelArgumentRule() throws {
     #expect(refused.error == ["error": "image-not-found", "message": "no such image file: nope.png=L"])
 }
 
+@Test("A combining mark after the equals sign begins the label and reaches the receipt unchanged")
+func labelBeginningWithCombiningMark() throws {
+    let folder = try TemporaryFolder()
+    try writeImage(folder.path("a.png"), width: 10, height: 10)
+    #expect(try tack("new", "b.tack", in: folder).status == 0)
+    let result = try tack("add", "b.tack", "a.png=\u{301}proof", in: folder)
+    #expect(result.status == 0)
+    let added = try result.output(AddOutput.self)
+    #expect(added.panels.count == 1)
+    let label = try #require(added.panels.first?.label)
+    #expect(label.unicodeScalars.elementsEqual("\u{301}proof".unicodeScalars))
+}
+
 @Test("The same image added twice is stored once, named by its type, and never rewritten")
 func sameImageIsStoredOnce() throws {
     let folder = try TemporaryFolder()

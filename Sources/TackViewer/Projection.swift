@@ -100,25 +100,40 @@ public struct Projection: Hashable, Sendable {
             width: viewport.deviceWidth / scale, height: viewport.deviceHeight / scale)
     }
 
-    /// The placements, in board order, whose label band or image overlaps the view, each with whether
+    /// The placements, in paint order, whose label band or image overlaps the view, each with whether
     /// its image does. A frame that only touches the view's edge does not overlap it.
     public func placementsInView(of layout: BoardLayout, in viewport: Viewport) -> [PlacementInView] {
         let visible = visibleRect(in: viewport)
-        return layout.placements.compactMap { placement in
-            let imageInView = overlaps(placement.imageFrame, visible)
-            guard imageInView || overlaps(placement.labelFrame, visible) else { return nil }
-            return PlacementInView(placement: placement, imageInView: imageInView)
+        let placements = layout.placements
+        return layout.inPaintOrder { number in
+            let imageInView = overlaps(placements.imageFrame(at: number), visible)
+            guard imageInView || overlaps(placements.labelFrame(at: number), visible) else { return nil }
+            return PlacementInView(placement: placements[number], imageInView: imageInView)
         }
     }
 
-    /// The placements, in board order, whose image overlaps the view: those whose image a frame shows.
+    /// The placements, in paint order, whose image overlaps the view: those whose image a frame shows.
     public func visibleImages(of layout: BoardLayout, in viewport: Viewport) -> [BoardLayout.Placement] {
         let visible = visibleRect(in: viewport)
-        return layout.placements.filter { overlaps($0.imageFrame, visible) }
+        let placements = layout.placements
+        return layout.inPaintOrder { overlaps(placements.imageFrame(at: $0), visible) ? placements[$0] : nil }
     }
 }
 
-private func overlaps(_ a: SceneRect, _ b: SceneRect) -> Bool {
+extension BoardLayout {
+    /// Grid pictures paint first. Within each group the last picture in reading order is on top. `visible` gets the number of each.
+    fileprivate func inPaintOrder<T>(_ visible: (Int) -> T?) -> [T] {
+        var grid: [T] = [], placed: [T] = []
+        for number in placements.indices {
+            guard let item = visible(number) else { continue }
+            if placements.isPlaced(at: number) { placed.append(item) } else { grid.append(item) }
+        }
+        grid.append(contentsOf: placed)
+        return grid
+    }
+}
+
+func overlaps(_ a: SceneRect, _ b: SceneRect) -> Bool {
     a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY
 }
 

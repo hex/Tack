@@ -14,6 +14,8 @@ public struct MarkPainter {
     public static let maxReach: Double = 4_194_304
 
     private let paints: [Paint]
+    /// Converts the displayed image rectangle to an isolated panel's native aspect ratio.
+    private let outputScale: CGSize
     /// The size of the context the marks are drawn into, in pixels.
     private let width: Int
     private let height: Int
@@ -31,6 +33,19 @@ public struct MarkPainter {
     public init(marks: [Mark], layout: BoardLayout, origin: ScenePoint, scale: Double, width: Int, height: Int) throws(TackError) {
         var work = MarkWork()
         try self.init(marks: marks, layout: layout, origin: origin, scale: scale, width: width, height: height, work: &work)
+    }
+
+    /// Draw the panel alone. The same two ratios take its attachments and the crossing sheet ink
+    /// from the displayed image to the native PNG, including independently rounded sides.
+    init(isolating place: BoardLayout.Placement, marks: [Mark], layout: BoardLayout) throws(TackError) {
+        let size = place.panel.transform.oriented
+        let x = 1 / place.scaleX, y = 1 / place.scaleY
+        let scale = max(x, y)
+        var work = MarkWork()
+        try self.init(marks: marks.filter { $0.panel == nil || $0.panel == place.panel.id },
+                      layout: layout, origin: place.imageFrame.origin, scale: scale,
+                      width: size.width, height: size.height, isolated: CGSize(width: x / scale, height: y / scale),
+                      work: &work)
     }
 
     /// As the first initializer, for a tile of the generation of marks numbered `generation`, with each
@@ -52,22 +67,30 @@ public struct MarkPainter {
     /// painter is a tile's, whatever its notes' lines come from.
     init(
         marks: [Mark], layout: BoardLayout, origin: ScenePoint, scale: Double, width: Int, height: Int,
-        lines: NoteLineSource = .fresh, tile: Bool = false, work: inout MarkWork
+        lines: NoteLineSource = .fresh, tile: Bool = false, isolated: CGSize? = nil,
+        selectedExposure: [PanelID: ExposedRegion.Picture]? = nil, work: inout MarkWork
     ) throws(TackError) {
         if case .lane(let layouts, _, let live) = lines {
             layouts.prune(live: live)
         }
-        let frames = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.panel.id, $0.imageFrame) })
+        let places = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.panel.id, $0) })
+        let stretch = isolated ?? CGSize(width: 1, height: 1)
+        outputScale = stretch
+        let paintWidth = isolated == nil ? width : Int(ceil(Double(width) / stretch.width))
+        let paintHeight = isolated == nil ? height : Int(ceil(Double(height) / stretch.height))
+        let overlaps = isolated == nil && layout.placements.contains { $0.panel.position != nil }
+        let exposure = selectedExposure ?? (overlaps && marks.contains(where: { $0.panel != nil }) ? layout.exposure : [:])
         var paints: [Paint] = []
         /// Of each paint's mark, when the painter is a tile's.
         var keys: [DrawingKey] = []
         var ids: [MarkID] = []
         for mark in marks {
             // A board's marks are on its own panels, and the layout places every panel of the board.
-            let frame = mark.panel.map { frames[$0]! }
-            let space = MarkSpaceInContext(
-                mark: mark.id, sceneOrigin: frame?.origin ?? ScenePoint(x: 0, y: 0), clip: frame, origin: origin, scale: scale)
-            guard let paint = try Paint(mark.shape, in: space, width: width, height: height, lines: lines, work: &work) else {
+            let place = mark.panel.map { places[$0]! }
+            let region = mark.panel.flatMap { exposure[$0]?.image }
+            if region?.isHidden == true { continue }
+            let space = MarkSpaceInContext(mark: mark.id, placement: place, region: region, origin: origin, scale: scale)
+            guard let paint = try Paint(mark.shape, in: space, width: paintWidth, height: paintHeight, lines: lines, work: &work) else {
                 continue
             }
             paints.append(paint)
@@ -103,7 +126,9 @@ public struct MarkPainter {
         // so there a mark drawn alone tells nothing of the mark among the others, and leaving one out can
         // change the pixels of another. Marks are left out only where every clip's edges lie on pixel
         // boundaries.
-        let hardEdged = board.hasWholeEdges && paints.allSatisfy { $0.clip?.hasWholeEdges ?? true }
+        let hardEdged = board.hasWholeEdges && paints.allSatisfy {
+            $0.pieces == nil && ($0.clip?.hasWholeEdges ?? true)
+        }
         let shows = hardEdged
             ? Self.showing(paints, keys: keys, clippedTo: clip, width: width, height: height, work: &work)
             : [Bool](repeating: true, count: paints.count)
@@ -206,14 +231,16 @@ public struct MarkPainter {
 
     /// Draws `paints`, the bottom one first, into `context`, which has no transform of its own, clipped to
     /// `boardClip` when one is given, and leaves the context's state as it was.
-    private static func draw(_ paints: [Paint], clippedTo boardClip: CGRect?, into context: CGContext) {
+    private static func draw(
+        _ paints: [Paint], clippedTo boardClip: CGRect?, into context: CGContext, stretch: CGSize = CGSize(width: 1, height: 1)
+    ) -> Void {
         context.saveGState()
         defer { context.restoreGState() }
         // A clip to a rectangle keeps the context's transform and leaves no path.
         if let boardClip { context.clip(to: boardClip) }
         // From here on y grows down from the context's top edge, as it does on the board.
         context.translateBy(x: 0, y: Double(context.height))
-        context.scaleBy(x: 1, y: -1)
+        context.scaleBy(x: stretch.width, y: -stretch.height)
         for paint in paints {
             paint.draw(into: context)
         }
@@ -247,7 +274,7 @@ public struct MarkPainter {
                 context.boundingBoxOfClipPath == whole,
                 "a tile's marks drawn into a context with a clip of its own: \(context.boundingBoxOfClipPath)")
         }
-        Self.draw(paints, clippedTo: boardClip, into: context)
+        Self.draw(paints, clippedTo: boardClip, into: context, stretch: outputScale)
     }
 }
 
@@ -306,7 +333,7 @@ struct MarkWork: Equatable {
 
 /// Where one mark's points land in a context, with y growing down from its top edge, and how long its
 /// lengths are there.
-private struct MarkSpaceInContext {
+struct MarkSpaceInContext {
     /// The mark, for errors.
     let mark: MarkID
     /// The scene point that is the space's (0, 0) less the scene point at the context's top-left corner.
@@ -315,23 +342,69 @@ private struct MarkSpaceInContext {
     /// The panel image a mark on it is clipped to, in context pixels; nil for the board.
     let clip: CGRect?
 
-    init(mark: MarkID, sceneOrigin: ScenePoint, clip: SceneRect?, origin: ScenePoint, scale: Double) {
+    /// Disjoint exposed pieces in context pixels. A single whole image uses the rectangular clip.
+    let pieces: [CGRect]?
+    /// Image-relative coordinates avoid losing fractions at distant sheet origins.
+    let mapping: TransformedPlace?
+    let ratioX: Double
+    let ratioY: Double
+
+    init(mark: MarkID, placement: BoardLayout.Placement?, region: ExposedRegion?, origin: ScenePoint,
+         scale: Double, background: SceneRect? = nil) {
         self.mark = mark
+        let sceneOrigin = placement?.imageFrame.origin ?? ScenePoint(x: 0, y: 0)
         offset = ScenePoint(x: sceneOrigin.x - origin.x, y: sceneOrigin.y - origin.y)
         self.scale = scale
-        self.clip = clip.map { frame in
-            CGRect(
-                x: scale * (frame.minX - origin.x), y: scale * (frame.minY - origin.y),
-                width: scale * frame.size.width, height: scale * frame.size.height)
+        func rect(_ frame: SceneRect) -> CGRect {
+            CGRect(x: scale * (frame.minX - origin.x), y: scale * (frame.minY - origin.y),
+                   width: scale * frame.size.width, height: scale * frame.size.height)
+        }
+        clip = (placement?.imageFrame ?? background).map(rect)
+        pieces = region.flatMap { $0.isWhole ? nil : $0.rectangles.map(rect) }
+        if let placement, !placement.panel.transform.isIdentity {
+            mapping = try! TransformedPlace(placement.mapping.transform, at: ScenePoint(x: 0, y: 0))
+            ratioX = placement.scaleX
+            ratioY = placement.scaleY
+        } else {
+            mapping = nil
+            ratioX = 1
+            ratioY = 1
         }
     }
 
     func point(_ point: MarkPoint) -> CGPoint {
-        CGPoint(x: scale * (offset.x + point.x), y: scale * (offset.y + point.y))
+        if let mapping {
+            guard let p = mapping.scenePoint(for: point) else { return CGPoint(x: CGFloat.nan, y: CGFloat.nan) }
+            return CGPoint(x: scale * (offset.x + p.x), y: scale * (offset.y + p.y))
+        }
+        return CGPoint(x: scale * (offset.x + point.x), y: scale * (offset.y + point.y))
     }
 
+    /// The larger ratio bounds a stroke in either direction.
     func length(_ length: MarkLength) -> Double {
-        scale * length.value
+        scale * length.value * max(ratioX, ratioY)
+    }
+
+    /// Native outlines include the dash pattern, joins, caps and arrowheads before mapping.
+    func mapped(_ ink: Ink) -> Ink {
+        guard let mapping else { return ink }
+        let color: CGColor
+        switch ink {
+        case .note: return ink
+        case .fill(_, let value), .stroke(_, _, _, let value): color = value
+        }
+        func axis(_ edge: PictureTransform.Edge, _ ratio: Double) -> CGPoint {
+            switch mapping.transform.nativeEdge(for: edge) {
+            case .left: CGPoint(x: ratio * scale, y: 0)
+            case .right: CGPoint(x: -ratio * scale, y: 0)
+            case .top: CGPoint(x: 0, y: ratio * scale)
+            case .bottom: CGPoint(x: 0, y: -ratio * scale)
+            }
+        }
+        let x = axis(.left, ratioX), y = axis(.top, ratioY)
+        let zero = point(MarkPoint(x: 0, y: 0)!)
+        var matrix = CGAffineTransform(a: x.x, b: y.x, c: x.y, d: y.y, tx: zero.x, ty: zero.y)
+        return .fill(ink.outline.copy(using: &matrix)!, color: color)
     }
 
     /// Fails with markTooLarge for the first of `shape`'s points, and then of its lengths, past
@@ -374,7 +447,21 @@ private struct MarkSpaceInContext {
     func clipMisses(width: Int, height: Int) -> Bool {
         // Only at a positive scale do the clip's origin and size give its edges as an ink box takes them.
         guard let clip, scale > 0 else { return false }
+        if let pieces {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            return !pieces.contains { $0.intersects(bounds) }
+        }
         return !InkBox(corner: clip.origin, width: clip.size.width, height: clip.size.height).reaches(width: width, height: height)
+    }
+
+    /// The ink must reach the same exposed part of the picture as the tile.
+    func shows(_ box: InkBox, width: Int, height: Int) -> Bool {
+        guard box.isFinite, let clip else { return true }
+        func overlaps(_ rect: CGRect) -> Bool {
+            max(0, Double(rect.minX), box.minX) < min(Double(width), Double(rect.maxX), box.maxX)
+                && max(0, Double(rect.minY), box.minY) < min(Double(height), Double(rect.maxY), box.maxY)
+        }
+        return pieces?.contains(where: overlaps) ?? overlaps(clip)
     }
 
     /// Fails with markTooLarge, naming `field`, the point's key in board.json, when `point` lies past
@@ -397,7 +484,7 @@ private struct MarkSpaceInContext {
 }
 
 /// The edges of the box a mark's ink lies in, in context pixels.
-private struct InkBox {
+struct InkBox {
     let minX: Double
     let minY: Double
     let maxX: Double
@@ -437,8 +524,9 @@ private struct InkBox {
 
 /// One mark as it is drawn: its ink, in context pixels, the rectangle it is clipped to, and the box its
 /// ink lies in.
-private struct Paint {
+struct Paint {
     let clip: CGRect?
+    let pieces: [CGRect]?
     let ink: Ink
     /// A stroke's points grown by its full width, which holds a round end, a join or an arrow's head; a
     /// note's box.
@@ -453,11 +541,18 @@ private struct Paint {
         work: inout MarkWork
     ) throws(TackError) {
         clip = space.clip
+        pieces = space.pieces
+        let geometry = space.mapping == nil ? space : MarkSpaceInContext(
+            mark: space.mark, placement: nil, region: nil, origin: ScenePoint(x: 0, y: 0), scale: 1)
+        let drawing: Ink
         /// The ink box of a stroke through `points`, nil when it misses the context; fails as the check does
         /// when it reaches.
         func reaching(_ points: [MarkPoint], _ stroke: Stroke) throws(TackError) -> InkBox? {
             let box = InkBox(around: points.map(space.point), margin: space.length(stroke.width))
             guard box.reaches(width: width, height: height) else { return nil }
+            if space.mapping != nil || space.pieces != nil {
+                guard space.shows(box, width: width, height: height) else { return nil }
+            }
             try space.check(shape)
             return box
         }
@@ -465,7 +560,7 @@ private struct Paint {
         case .circle(let box, let stroke):
             guard let reached = try reaching([box.from, box.to], stroke) else { return nil }
             inkBox = reached
-            let rect = boxRect(box, in: space)
+            let rect = boxRect(box, in: geometry)
             let ellipse = CGMutablePath()
             let toBox = CGAffineTransform(translationX: rect.midX, y: rect.midY).scaledBy(x: rect.width / 2, y: rect.height / 2)
             // An open path all the way round: Core Graphics strokes a closed ellipse wrongly once the stroke is
@@ -477,41 +572,41 @@ private struct Paint {
                     center: .zero, radius: 1, startAngle: Double(piece) * .pi / 8, endAngle: Double(piece + 1) * .pi / 8,
                     clockwise: false, transform: toBox)
             }
-            ink = .stroke(ellipse, width: space.length(stroke.width), dash: [], color: cgColor(stroke.color))
+            drawing = .stroke(ellipse, width: geometry.length(stroke.width), dash: [], color: cgColor(stroke.color))
             work.paths += 1
         case .rect(let box, let stroke):
             guard let reached = try reaching([box.from, box.to], stroke) else { return nil }
             inkBox = reached
-            ink = .stroke(
-                CGPath(rect: boxRect(box, in: space), transform: nil), width: space.length(stroke.width), dash: [],
+            drawing = .stroke(
+                CGPath(rect: boxRect(box, in: geometry), transform: nil), width: geometry.length(stroke.width), dash: [],
                 color: cgColor(stroke.color))
             work.paths += 1
         case .line(let segment, let stroke):
             guard let reached = try reaching([segment.from, segment.to], stroke) else { return nil }
             inkBox = reached
-            ink = .stroke(segmentPath(segment, in: space), width: space.length(stroke.width), dash: [], color: cgColor(stroke.color))
+            drawing = .stroke(segmentPath(segment, in: geometry), width: geometry.length(stroke.width), dash: [], color: cgColor(stroke.color))
             work.paths += 1
         case .dashed(let segment, let stroke):
             guard let reached = try reaching([segment.from, segment.to], stroke) else { return nil }
             inkBox = reached
-            let path = segmentPath(segment, in: space)
-            let width = space.length(stroke.width)
+            let path = segmentPath(segment, in: geometry)
+            let width = geometry.length(stroke.width)
             // Ends that differ on the board can land on one point in the context, where Core Graphics paints no
             // dash at all; undashed, the mark is a dot, as a line's is.
             let dash = path.boundingBoxOfPath.size == .zero ? [] : [CGFloat(4 * width), CGFloat(2 * width)]
-            ink = .stroke(path, width: width, dash: dash, color: cgColor(stroke.color))
+            drawing = .stroke(path, width: width, dash: dash, color: cgColor(stroke.color))
             work.paths += 1
         case .pen(let path, let stroke):
             guard let reached = try reaching(path.points, stroke) else { return nil }
             inkBox = reached
             let pen = CGMutablePath()
-            pen.addLines(between: path.points.map(space.point))
-            ink = .stroke(pen, width: space.length(stroke.width), dash: [], color: cgColor(stroke.color))
+            pen.addLines(between: path.points.map(geometry.point))
+            drawing = .stroke(pen, width: geometry.length(stroke.width), dash: [], color: cgColor(stroke.color))
             work.paths += 1
         case .arrow(let segment, let stroke):
             guard let reached = try reaching([segment.from, segment.to], stroke) else { return nil }
             inkBox = reached
-            ink = .fill(arrowPath(segment, width: space.length(stroke.width), in: space), color: cgColor(stroke.color))
+            drawing = .fill(arrowPath(segment, width: geometry.length(stroke.width), in: geometry), color: cgColor(stroke.color))
             work.paths += 1
         case .note(let note):
             guard !NoteLayout.surelyMisses(note, in: space, width: width, height: height) else { return nil }
@@ -531,8 +626,12 @@ private struct Paint {
             inkBox = InkBox(corner: layout.box.origin, width: layout.box.width, height: layout.box.height)
             guard inkBox.reaches(width: width, height: height) else { return nil }
             if let refusal { throw refusal }
-            ink = .note(layout)
+            if space.mapping != nil || space.pieces != nil {
+                guard space.shows(inkBox, width: width, height: height) else { return nil }
+            }
+            drawing = .note(layout)
         }
+        ink = space.mapped(drawing)
         work.paints += 1
     }
 
@@ -547,7 +646,8 @@ private struct Paint {
     func draw(into context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
-        if let clip { context.clip(to: clip) }
+        if let pieces { context.clip(to: pieces) }
+        else if let clip { context.clip(to: clip) }
         switch ink {
         case .fill(let path, let color):
             context.addPath(path)
@@ -568,7 +668,7 @@ private struct Paint {
     }
 }
 
-private enum Ink {
+enum Ink {
     /// `path` stroked `width` px wide, centred on it, with round caps and joins; dashed with the lengths
     /// of `dash`, painted and left alternately, unless it is empty.
     case stroke(CGPath, width: Double, dash: [CGFloat], color: CGColor)
@@ -579,32 +679,42 @@ private enum Ink {
 
 /// A note as it is drawn: its box in context pixels, and its text set in lines in scene pixels, so that it
 /// wraps at the same words at every scale.
-private struct NoteLayout {
+struct NoteLayout {
     let box: CGRect
     let fill: CGColor
     /// The colour of the text.
     let color: CGColor
-    /// Context pixels per scene pixel.
+    /// Context pixels per native unit along the upright text axes.
     let scale: Double
+    let scaleY: Double
     let lines: NoteLines
 
-    /// `note`, whose text is set in `lines`, where `space` places it.
+    /// The centre follows the picture. The lines stay upright.
     init(_ note: Note, lines: NoteLines, in space: MarkSpaceInContext) {
         self.lines = lines
-        let corner = space.point(note.at)
-        box = CGRect(
-            x: corner.x, y: corner.y, width: space.length(note.width),
-            height: space.scale * lines.height)
+        if let mapping = space.mapping {
+            let size = TransformedPlace.NoteSize(width: note.width.value, height: lines.height)
+            if let frame = mapping.noteFrame(for: size, at: note.at) {
+                box = CGRect(x: (frame.minX + space.offset.x) * space.scale, y: (frame.minY + space.offset.y) * space.scale,
+                             width: frame.size.width * space.scale, height: frame.size.height * space.scale)
+            } else {
+                box = .null
+            }
+        } else {
+            let corner = space.point(note.at)
+            box = CGRect(x: corner.x, y: corner.y, width: space.length(note.width), height: space.scale * lines.height)
+        }
         fill = cgColor(note.fill)
         color = cgColor(note.color)
-        scale = space.scale
+        scale = space.scale * space.ratioX
+        scaleY = space.scale * space.ratioY
     }
 
     /// Whether `note`'s box misses a `width` x `height` px context whatever its height, told without setting
     /// its text: it lies left of the context, right of it or below it, and every value of the box is
     /// finite, its height too. False when that cannot be told here.
     static func surelyMisses(_ note: Note, in space: MarkSpaceInContext, width: Int, height: Int) -> Bool {
-        guard space.scale > 0, space.scale.isFinite else { return false }
+        guard space.mapping == nil, space.scale > 0, space.scale.isFinite else { return false }
         // A paragraph sets in at most one line for each UTF-16 unit of it, an empty one in one line, and
         // each LF that parts two is a unit itself: the lines are at most the text's units and one.
         let (mostLines, overflows) = note.text.rawValue.utf16.count.addingReportingOverflow(1)
@@ -624,7 +734,7 @@ private struct NoteLayout {
         context.fill(box)
         context.clip(to: box)
         context.translateBy(x: box.minX, y: box.minY)
-        context.scaleBy(x: scale, y: scale)
+        context.scaleBy(x: scale, y: scaleY)
         // y grows down here, so the glyphs are flipped back upright.
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
         context.setShouldSmoothFonts(false)

@@ -9,9 +9,10 @@ import Testing
 /// The view is 800 x 600 points at 1 device pixel per point, so a camera at scale 1 with offset (400 - x, 300 - y)
 /// puts scene point (x, y) at its centre.
 private let viewport = Viewport(size: ViewSize(width: 800, height: 600), backingScale: 1)
-private let layout = BoardLayout(board: Board.empty
-    .appending(Round(id: .generate(), columns: ColumnCount(2)!, panels: (0..<3).map { _ in panel(100, 200) })!)
-    .appending(Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel(300, 100)])!))
+private let layout = BoardLayout(rounds: [
+    Round(id: .generate(), columns: ColumnCount(2)!, panels: (0..<3).map { _ in panel(100, 200) })!,
+    Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel(300, 100)])!,
+])
 
 private func panel(_ width: Int, _ height: Int) -> Panel {
     Panel(
@@ -51,19 +52,19 @@ func stepsInBoardOrder() {
 
     // Cells 4000 wide, pitch 4080: 2000 right of the second panel's corner is in its cell but past the panel, 100
     // wide, whose right edge comes to the centre.
-    let uneven = BoardLayout(board: Board.empty.appending(
-        Round(id: .generate(), columns: ColumnCount(2)!, panels: [panel(4000, 300), panel(100, 300)])!))
+    let uneven = BoardLayout(rounds: [
+        Round(id: .generate(), columns: ColumnCount(2)!, panels: [panel(4000, 300), panel(100, 300)])!])
     #expect(after(.next, from: centred(on: 2000, 250), on: uneven) == centred(on: 4180, 250))
 
     // The narrow panel first: 3900 is in its cell, 4000 wide, but 3800 past the panel and 180 before the second one.
     // Label bands beside a cell that wide are 200 high, so the narrow panel is 100 x 500 with its band.
-    let narrowFirst = BoardLayout(board: Board.empty.appending(
-        Round(id: .generate(), columns: ColumnCount(2)!, panels: [panel(100, 300), panel(4000, 300)])!))
+    let narrowFirst = BoardLayout(rounds: [
+        Round(id: .generate(), columns: ColumnCount(2)!, panels: [panel(100, 300), panel(4000, 300)])!])
     #expect(CellGrid(layout: narrowFirst).position(nearest: ScenePoint(x: 3900, y: 250)) == 1)
     #expect(after(.next, from: centred(on: 3900, 250), on: narrowFirst) == centred(on: 3900, 250))
     #expect(after(.previous, from: centred(on: 3900, 250), on: narrowFirst) == centred(on: 50, 250))
 
-    let one = BoardLayout(board: Board.empty.appending(Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel(100, 200)])!))
+    let one = BoardLayout(rounds: [Round(id: .generate(), columns: ColumnCount(1)!, panels: [panel(100, 200)])!])
     #expect(after(.next, from: a, on: one) == a)
     #expect(after(.previous, from: a, on: one) == a)
 }

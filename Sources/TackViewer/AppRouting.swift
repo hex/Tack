@@ -3,7 +3,7 @@ import TackCore
 
 /// What the app is to do once AppRouting's state changed, in order.
 public enum AppEffect: Equatable, Sendable {
-    /// Do this to a window, or look this request up. `.draft` and `.offerRecovery` are never given: AppRouting
+    /// Do this to a window, or look this request up. `.draft`, `.add` and `.offerRecovery` are never given: AppRouting
     /// takes them.
     case window(WindowEffect)
     /// Make or reopen a temporary board on the queue that looks requests up, then give what came of it
@@ -15,6 +15,35 @@ public enum AppEffect: Equatable, Sendable {
     case copy(SavedCopy)
     /// Write this PNG of a board on the queue of writes, then give what came of it to `pictured`.
     case picture(BoardPicture)
+    /// Make this change to a board's sheets on the queue of writes, then give what came of it to `changed`.
+    case change(SheetWrite)
+    /// Tell the window, which asked for this change to its board's sheets, what came of it.
+    case changed(SheetChange, Result<WrittenSheet, SheetRefusal>, on: WindowID)
+    /// Make this edit of what is on a board's sheets on the queue of writes, then give what came of it to `edited`.
+    case edit(EditWrite)
+    /// Tell the window, which asked for this edit, what came of it.
+    case edited(BoardEdit, Result<WrittenBoard, EditRefusal>, on: WindowID)
+    /// Make this Send of a saved board's comments on the queue of writes, then give what came of it to `sent`.
+    case send(SendWrite)
+    /// Tell the window, which asked for the Send, what came of it.
+    case sent(Result<SentBoard, EditRefusal>, on: WindowID)
+    /// Tell the window that images dropped on it, or the ones its temporary board was made with, were put on the board as
+    /// these pieces.
+    case dropped(SheetPieces, on: WindowID)
+    /// Add these images to a saved board on the queue of writes, then give what came of it to `added`.
+    case add(RoundWrite)
+    /// Tell the window, whose saved board in this folder images were dropped on, what came of them.
+    case added(RoundOutcome, in: FileID, on: WindowID)
+    /// Make a file of this image pasted on the queue that looks requests up, then give what came of it to `converted`.
+    case convert(PastedImage)
+    /// Remove this file of an image pasted: no add takes it any more.
+    case discard(PastedFile)
+    /// Do what Save… does on this window: it was chosen while the change made now was under way.
+    case saveAgain(WindowID)
+    /// Do what Save As… does on this window: it was chosen while the change made now was under way.
+    case saveAsAgain(WindowID)
+    /// Close this window as its close button does: that was asked for while the change made now was under way.
+    case closeAgain(WindowID)
     /// Offer the PNG at this URL, in the folder made for it, to the services that can share it: over the window's
     /// share button when `fromControls`. The folder goes at once when the person cancels or the service fails, and
     /// the reason a service failed for goes to `notShared`.
@@ -45,6 +74,19 @@ public enum Ending: Equatable, Sendable {
     case now
     /// It waits, after these effects.
     case later([AppEffect])
+}
+
+/// What waits for the change made by hand that a window is writing to its board. A change that is made has it go on, and
+/// one that is refused drops it.
+public enum SheetWish: Equatable, Sendable {
+    /// Another change: the plus was pressed.
+    case change(SheetChange)
+    /// Save… was chosen.
+    case save
+    /// Save As… was chosen.
+    case saveAs
+    /// The window was asked to close.
+    case close
 }
 
 /// A copy of a saved board to make for its window's Save As. The app makes it off the main thread, then
@@ -101,6 +143,19 @@ public struct AppRouting: ~Copyable, Sendable {
     /// What the last scan found and no choice answered.
     private var found: [RecoveryEntry] = []
     private var recoveryMessage: String?
+    /// What waits on each window for the change made by hand that is being written to its board: what was asked for last. A
+    /// quit takes the place of all of them.
+    private var wishes: [WindowID: SheetWish] = [:]
+    /// The name typed in each window since the one being written on its board, which is written before what waits goes on.
+    private var namesTypedSince: [WindowID: SheetChange] = [:]
+    /// The edit asked for in each window since the change being written to its board, and made after that, whatever comes of
+    /// it.
+    private var editsSince: [WindowID: BoardEdit] = [:]
+    /// The images dropped on the saved board of each window, for the folder it showed, since the change being written there:
+    /// they are added after that, whatever comes of it.
+    private var dropsSince: [WindowID: (drop: Drop, folder: FileID)] = [:]
+    /// The files made of images pasted that an add takes, or can take again.
+    private var pastedFiles: [PastedFile] = []
     /// The board of each request recovery's Reopen made.
     private var reopening: [OpenRequest: DraftID] = [:]
 
@@ -117,11 +172,13 @@ public struct AppRouting: ~Copyable, Sendable {
     public var drafts: DraftOwnership { draftRouting.drafts }
 
     /// Which of Save, Save As and zoom act on the key window `key`, as `WindowRouting.menu` takes it: a
-    /// temporary board a write runs on is neither saved nor copied until the write ends, and no saved board is
-    /// copied once a quit was asked for.
+    /// temporary board a write runs on, or an image pasted is made ready for, is neither saved nor copied until that
+    /// ends, and no saved board is copied once a quit was asked for.
     public func menu(key: WindowID?) -> MenuEligibility {
         let menu = windowRouting.menu(key: key)
-        let starts = key.flatMap { windowRouting.draft(in: $0) }.map { draftRouting.writes[$0] == nil } ?? draftRouting.startsCopies
+        let starts = key.flatMap { window in
+            windowRouting.draft(in: window).map { draftRouting.writes[$0] == nil && !addsImages(on: window) }
+        } ?? draftRouting.startsCopies
         return MenuEligibility(save: menu.save && starts, saveAs: menu.saveAs && starts, zoom: menu.zoom)
     }
 
@@ -171,9 +228,95 @@ public struct AppRouting: ~Copyable, Sendable {
         lookUp(windowRouting.pickRecent(board, from: window))
     }
 
-    /// `offer` was dropped on the window `window`.
-    public mutating func drop(_ offer: [OfferedItem], on window: WindowID) -> [AppEffect] {
-        lookUp(windowRouting.drop(offer, on: window))
+    /// `offer` was dropped on the window `window`, which showed the sheet `sheet` of the board in `folder`, nil for a window
+    /// that showed none. Images go to that sheet, whichever one the window shows once they are looked up, and on a saved
+    /// board only to that folder: with none shown a saved board gets no images.
+    public mutating func drop(
+        _ offer: [OfferedItem], on window: WindowID, showing sheet: SheetID?, in folder: FileID? = nil
+    ) -> [AppEffect] {
+        lookUp(windowRouting.drop(offer, on: window, showing: sheet, in: folder))
+    }
+
+    /// Whether a paste on the window `window` starts now: not while anything asked for there is under way or a change made there
+    /// by hand is being written, nor on a temporary board a write runs on or that is about to be asked about, and on none once
+    /// a quit was asked for. Never in bench mode.
+    public func startsPaste(on window: WindowID) -> Bool {
+        guard draftRouting.startsCopies, windowRouting.takesPaste(on: window), !isChanging(window) else { return false }
+        return windowRouting.draft(in: window).map { draftRouting.writes[$0] == nil && !draftRouting.awaitsQuestion($0) } ?? true
+    }
+
+    /// `clipping` was pasted on the window `window`, which showed the sheet `sheet` of the board in `folder`, nil for a window
+    /// that showed none. Files go where a drop of them goes. An image goes to that sheet as a round of its own, on the blank
+    /// board to a temporary board, once a file is made of it: a change made by hand there, a save, a close and a quit wait for
+    /// that. Nothing while no paste starts there.
+    public mutating func paste(
+        _ clipping: Clipping, on window: WindowID, showing sheet: SheetID?, in folder: FileID?
+    ) -> [AppEffect] {
+        guard startsPaste(on: window) else { return [] }
+        let bytes: Data
+        switch clipping {
+        case .files(let offer): return drop(offer, on: window, showing: sheet, in: folder)
+        case .image(let image): bytes = image
+        }
+        let destination: PastedImage.Destination
+        if let id = windowRouting.draft(in: window) {
+            // A window that has not read its board shows its first sheet then, which every temporary board is made with.
+            destination = .draft(id, sheet ?? .initial)
+        } else if windowRouting.savedBoard(in: window) == nil {
+            destination = .blankBoard
+        } else if let sheet, let folder {
+            destination = .savedBoard(sheet, in: folder)
+        } else {
+            return [.window(.refuse(.noSheetShown, on: window))]
+        }
+        let paste = PastedImage(bytes, on: window, for: windowRouting.paste(on: window), to: destination)
+        draftRouting.begin(.paste(paste))
+        return [.convert(paste)]
+    }
+
+    /// What came of the file of an image pasted: made, the image is added where it was pasted, and what waited for it goes on
+    /// after that. Refused, it drops what waited, stops a quit waiting, and says why. Given again, it changes nothing.
+    public mutating func converted(_ completed: CompletedPaste, active: Bool) -> [AppEffect] {
+        let paste = completed.paste
+        guard draftRouting.handWrites.contains(.paste(paste)) else { return [] }
+        let file: PastedFile
+        switch completed.outcome {
+        case .success(let made): file = made
+        case .failure(let refusal): return ended(paste, saying: .notPasted(refusal)) + ended(paste.request)
+        }
+        pastedFiles.append(file)
+        let images = [ImportRequest(source: file.url, label: nil)]
+        switch paste.destination {
+        // What is started here starts before the paste ends, for a quit to wait for it.
+        case .blankBoard:
+            return take(draftRouting.start(images, quitWaits: true), for: paste.request, active: active) + ended(paste)
+        case .draft(let id, let sheet): return begin(.add(Drop(images, on: sheet)), on: id) + ended(paste) + ended(paste.request)
+        case .savedBoard(let sheet, let folder):
+            guard let board = windowRouting.savedBoard(in: paste.window) else {
+                return ended(paste, saying: .notPut(.anotherBoard)) + ended(paste.request) + discardPastedFiles()
+            }
+            let round = RoundWrite(Drop(images, on: sheet), in: folder, on: board, in: paste.window)
+            return ended(paste, then: round) + ended(paste.request)
+        }
+    }
+
+    /// The file of the image pasted as `paste` is made, or not, which its window then says in `news`. What waited for it goes on,
+    /// after `round`, when that is what the image is added as.
+    private mutating func ended(
+        _ paste: PastedImage, saying news: WindowNews? = nil, then round: RoundWrite? = nil
+    ) -> [AppEffect] {
+        let window = paste.window
+        let next = round.map(HandWrite.round) ?? nextWrite(on: window)
+        guard let effects = draftRouting.ended(.paste(paste), made: news == nil, next: next) else { return [] }
+        return goOn(on: window, saying: news, with: next, made: news == nil) + follow(effects)
+    }
+
+    /// Has the files made of images pasted go that no add takes any more, nor can take again.
+    private mutating func discardPastedFiles() -> [AppEffect] {
+        guard !pastedFiles.isEmpty else { return [] }
+        let sources = draftRouting.sources
+        defer { pastedFiles.removeAll { !sources.contains($0.url) } }
+        return pastedFiles.filter { !sources.contains($0.url) }.map(AppEffect.discard)
     }
 
     /// Gives the app the lookups `effects` asks for, or holds them while a save runs.
@@ -209,13 +352,52 @@ public struct AppRouting: ~Copyable, Sendable {
         }
         var effects: [AppEffect] = []
         for effect in windowRouting.resolved(request, resolution, active: active) {
-            if case .draft(let request, let work) = effect {
-                effects += begin(work, for: request, active: active)
-            } else {
-                effects += given([effect])
+            switch effect {
+            case .draft(let request, let work): effects += begin(work, for: request, active: active)
+            case .add(let images, let sheet, let folder, let window): effects += add(Drop(images, on: sheet), in: folder, on: window)
+            default: effects += given([effect])
             }
         }
         return effects
+    }
+
+    /// Adds `drop` to the saved board of the window `window`, where the board is now, while that is in `folder`, once the
+    /// change made there by hand before it is written. Not while other images are being added there, or once a quit was asked
+    /// for: the window says so.
+    private mutating func add(_ drop: Drop, in folder: FileID, on window: WindowID) -> [AppEffect] {
+        guard let board = windowRouting.savedBoard(in: window) else { return [] }
+        guard draftRouting.startsCopies else { return windowRouting.say(.notPut(.quitting), on: window).map(AppEffect.window) }
+        guard !addsImages(on: window) else { return windowRouting.say(.busy(.adding), on: window).map(AppEffect.window) }
+        guard !isChanging(window) else {
+            dropsSince[window] = (drop, folder)
+            return []
+        }
+        let write = RoundWrite(drop, in: folder, on: board, in: window)
+        draftRouting.begin(.round(write))
+        return [.add(write)]
+    }
+
+    /// Whether images dropped on the window `window` are being added to its saved board, or are to be, or an image pasted there
+    /// is made ready for that.
+    private func addsImages(on window: WindowID) -> Bool {
+        dropsSince[window] != nil || draftRouting.handWrites.contains {
+            switch $0 {
+            case .round, .paste: $0.window == window
+            case .sheets, .edit, .send: false
+            }
+        }
+    }
+
+    /// What came of images added to a saved board. Once they are on it, what the window said before goes, and what waited for
+    /// them goes on; refused, or when that is not known, it drops what waited, stops a quit waiting, and says why. Given again,
+    /// it changes nothing.
+    public mutating func added(_ completed: CompletedRound) -> [AppEffect] {
+        let (write, outcome) = (completed.write, completed.outcome)
+        let made = if case .added = outcome { true } else { false }
+        let next = nextWrite(on: write.window)
+        guard let effects = draftRouting.ended(.round(write), made: made, next: next) else { return [] }
+        return [.added(outcome, in: write.folder, on: write.window)]
+            + goOn(on: write.window, saying: outcome.news, with: next, made: made) + follow(effects) + discardPastedFiles()
     }
 
     private mutating func begin(_ work: DraftRequest, for request: OpenRequest, active: Bool) -> [AppEffect] {
@@ -227,9 +409,12 @@ public struct AppRouting: ~Copyable, Sendable {
         case .start(let images):
             return take(draftRouting.start(images), for: request, active: active)
         case .add(let id, let images):
-            // Saved since the lookup, the board takes no images: its window says so.
+            // Saved since the lookup, the board is in the saved board's window now: looked up again, the images go there.
             if draftRouting.retired[id] != nil { return lookUp(windowRouting.lookUpAgain(request)) }
-            return begin(.add(Drop(images)), on: id) + ended(request)
+            guard !addsImages(on: windowRouting.window(of: id)) else { return say(.busy(.adding), about: id) + ended(request) }
+            // A window that had not read its board then was to show its first sheet, which every temporary board is
+            // made with.
+            return begin(.add(Drop(images, on: windowRouting.sheet(of: request) ?? .initial)), on: id) + ended(request)
         }
     }
 
@@ -239,7 +424,7 @@ public struct AppRouting: ~Copyable, Sendable {
         guard !draftRouting.isOpening(completed.opening),
               let asked = openings.firstIndex(where: { $0.opening == completed.opening })
         else { return [] }
-        return take(effects, for: openings.remove(at: asked).request, active: active)
+        return take(effects, for: openings.remove(at: asked).request, active: active) + discardPastedFiles()
     }
 
     /// Does for `request` what the temporary boards give, in order: the request goes on only while a board is
@@ -258,6 +443,7 @@ public struct AppRouting: ~Copyable, Sendable {
                     id, at: draftRouting.boardURL(of: id).filePath, watch: watch(of: id), for: request, active: active
                 ).map(AppEffect.window)
                 if let first, !first.thumbnailWarnings.isEmpty { given += say(.added(first.thumbnailWarnings), about: id) }
+                given += dropped(first?.pieces, on: id)
             case .refused(.retired(_, .saved(let board))):
                 given += lookUp(windowRouting.lookUpAgain(request, at: board))
                 goesOn = true
@@ -302,16 +488,186 @@ public struct AppRouting: ~Copyable, Sendable {
     /// Adds the images of the last add that failed on the temporary board of the window `window` again, when that
     /// add is known to have added none. Nothing otherwise, as when asked twice.
     public mutating func addAgain(on window: WindowID) -> [AppEffect] {
-        guard let id = windowRouting.draft(in: window), let drop = draftRouting.retryOffer(for: id),
-              let start = draftRouting.retry(drop, on: id)
-        else { return [] }
-        return began(start, on: id)
+        guard let id = windowRouting.draft(in: window), let drop = draftRouting.retryOffer(for: id) else { return [] }
+        guard !addsImages(on: window) else { return say(.busy(.adding), about: id) }
+        return draftRouting.retry(drop, on: id).map { began($0, on: id) } ?? []
+    }
+
+    /// Whether `wish` waits on the window `window`, in place of what waited there before: while a change made there by hand
+    /// is being written to its board.
+    public mutating func waits(_ wish: SheetWish, on window: WindowID) -> Bool {
+        guard isChanging(window) else { return false }
+        wishes[window] = wish
+        return true
+    }
+
+    /// Whether a change made by hand in the window `window` is being written to its board.
+    private func isChanging(_ window: WindowID) -> Bool { draftRouting.handWrites.contains { $0.window == window } }
+
+    /// Why the plus makes no sheet on the board of the window `window` now: a save or a move to the Trash takes the
+    /// temporary board away, it is about to be asked about, or a quit was asked for. Nil when it makes one.
+    private func noSheetMade(in window: WindowID) -> WindowNews? {
+        guard draftRouting.startsCopies else { return .sheetNotMade(.quitting) }
+        guard let id = windowRouting.draft(in: window) else { return nil }
+        return switch draftRouting.writes[id] {
+        case .saving: .busy(.saving)
+        case .trashing: .busy(.trashing)
+        case .adding, .copying, nil: draftRouting.awaitsQuestion(id) ? .deciding : nil
+        }
+    }
+
+    /// Whether typing a name for a sheet starts in the window `window` now: as the plus makes one, but not while a change
+    /// is being made, so that at most one name waits to be written.
+    public func namesSheets(in window: WindowID) -> Bool {
+        board(in: window) != nil && noSheetMade(in: window) == nil && !isChanging(window)
+    }
+
+    /// Whether an edit of what is on its board's sheets starts in the window `window` now: as the plus makes a sheet, but not
+    /// while another edit is being made, or is to be, nor while images are being added to its saved board.
+    public func editsBoard(in window: WindowID) -> Bool {
+        let isEditing = editsSince[window] != nil || draftRouting.handWrites.contains {
+            if case .edit(let write) = $0 { write.window == window } else { false }
+        }
+        return board(in: window) != nil && noSheetMade(in: window) == nil && !isEditing && !addsImages(on: window)
+    }
+
+    /// Whether pictures and rounds are put elsewhere on their board in the window `window` now: as an edit starts, but only
+    /// while nothing else asked for there is under way. A PNG being written, of the board as it was, does not count.
+    public func arrangesBoard(in window: WindowID) -> Bool {
+        guard editsBoard(in: window), !isChanging(window), !windowRouting.isAsking(window),
+              !draftRouting.copies.contains(where: { $0.window == window })
+        else { return false }
+        return windowRouting.draft(in: window).map { draftRouting.writes[$0] == nil } ?? true
+    }
+
+    /// Makes `edit` on the board of the window `window`, where the board is now, once the change made there by hand before it
+    /// is written. Where the plus makes no sheet now, and while another edit waits already, it is refused, and the window says why.
+    /// Nothing for a window with no board.
+    public mutating func edit(_ edit: BoardEdit, on window: WindowID) -> [AppEffect] {
+        guard let board = board(in: window) else { return [] }
+        guard noSheetMade(in: window) == nil, editsSince[window] == nil else {
+            let refusal = draftRouting.startsCopies ? EditRefusal.busy : .quitting
+            return [.edited(edit, .failure(refusal), on: window)]
+                + windowRouting.say(edit.news(of: refusal), on: window).map(AppEffect.window)
+        }
+        guard !isChanging(window) else {
+            editsSince[window] = edit
+            return []
+        }
+        let write = EditWrite(edit, on: board, in: window)
+        draftRouting.begin(.edit(write))
+        return [.edit(write)]
+    }
+
+    /// What came of an edit of what is on a board's sheets. Once it is made, what the window said before goes, and what waited
+    /// for it goes on, after the name typed since is written; refused, it drops what waited, stops a quit waiting, and says
+    /// why, and the name is written all the same. Given again, it changes nothing.
+    public mutating func edited(_ completed: CompletedEdit) -> [AppEffect] {
+        let (edit, window) = (completed.edit, completed.write.window)
+        let refusal: EditRefusal? = if case .failure(let refusal) = completed.outcome { refusal } else { nil }
+        let next = nextWrite(on: window)
+        guard let effects = draftRouting.ended(.edit(completed.write), made: refusal == nil, next: next) else { return [] }
+        let news = refusal.map(edit.news(of:)) ?? .edited
+        return [.edited(edit, completed.outcome, on: window)]
+            + goOn(on: window, saying: news, with: next, made: refusal == nil) + follow(effects)
+    }
+
+    /// Sends `reviewed`, all the Open comments of the saved board that the window `window` shows from `folder`, as one batch, while
+    /// nothing else asked for there is under way: otherwise the window says why not. Nothing for a temporary board, which is saved
+    /// first.
+    public mutating func send(_ reviewed: [CommentReview], in folder: FileID, on window: WindowID) -> [AppEffect] {
+        guard let board = board(in: window), windowRouting.draft(in: window) == nil else { return [] }
+        guard arrangesBoard(in: window) else {
+            let refusal = draftRouting.startsCopies ? EditRefusal.busy : .quitting
+            return windowRouting.say(.notSent(refusal), on: window).map(AppEffect.window)
+        }
+        let write = SendWrite(reviewed, in: folder, on: board, window: window)
+        draftRouting.begin(.send(write))
+        return [.send(write)]
+    }
+
+    /// What came of a Send. What waited for it goes on as after an edit, and one refused is said. Given again, it changes nothing.
+    public mutating func sent(_ completed: CompletedSend) -> [AppEffect] {
+        let window = completed.write.window
+        let refusal: EditRefusal? = if case .failure(let refusal) = completed.outcome { refusal } else { nil }
+        let next = nextWrite(on: window)
+        guard let effects = draftRouting.ended(.send(completed.write), made: refusal == nil, next: next) else { return [] }
+        return [.sent(completed.outcome, on: window)]
+            + goOn(on: window, saying: refusal.map(WindowNews.notSent) ?? .edited, with: next, made: refusal == nil) + follow(effects)
+    }
+
+    /// What is written to the board of the window `window` after the change being written there: the name typed since, or else
+    /// the edit asked for since, or else the images dropped since.
+    private func nextWrite(on window: WindowID) -> HandWrite? {
+        guard let board = board(in: window) else { return nil }
+        if let name = namesTypedSince[window] { return .sheets(SheetWrite(name, on: board, in: window)) }
+        if let edit = editsSince[window] { return .edit(EditWrite(edit, on: board, in: window)) }
+        return dropsSince[window].map { .round(RoundWrite($0.drop, in: $0.folder, on: board, in: window)) }
+    }
+
+    /// The change being written to the board of the window `window` ended, `made` or not, and the window says `news` of it, nil
+    /// for nothing. `next`, what is written after it, starts, and with none what waited goes on, when it was made.
+    private mutating func goOn(on window: WindowID, saying news: WindowNews?, with next: HandWrite?, made: Bool) -> [AppEffect] {
+        if !made { wishes[window] = nil }
+        let said = news.map { windowRouting.say($0, on: window).map(AppEffect.window) } ?? []
+        switch next {
+        case .sheets(let write):
+            namesTypedSince[window] = nil
+            return said + [.change(write)]
+        case .edit(let write):
+            editsSince[window] = nil
+            return said + [.edit(write)]
+        case .round(let write):
+            dropsSince[window] = nil
+            return said + [.add(write)]
+        case .paste, .send: preconditionFailure("\(window) waits for neither a paste nor a Send")
+        case nil: break
+        }
+        return switch wishes.removeValue(forKey: window) {
+        case .change(let next): said + change(next, on: window)
+        case .save: said + [.saveAgain(window)]
+        case .saveAs: said + [.saveAsAgain(window)]
+        case .close: said + [.closeAgain(window)]
+        case nil: said
+        }
+    }
+
+    /// Makes `change` to the sheets of the board of the window `window`, where the board is now, or has it wait for the
+    /// one being made. A name that waits was typed since the one being written, and is written before what else waits goes
+    /// on. Where the plus makes no sheet now, the window says why. Nothing for a window with no board.
+    public mutating func change(_ change: SheetChange, on window: WindowID) -> [AppEffect] {
+        guard let board = board(in: window) else { return [] }
+        if case .rename = change.kind, isChanging(window) {
+            namesTypedSince[window] = change
+            return []
+        }
+        if let news = noSheetMade(in: window) { return windowRouting.say(news, on: window).map(AppEffect.window) }
+        guard !waits(.change(change), on: window) else { return [] }
+        let write = SheetWrite(change, on: board, in: window)
+        draftRouting.begin(.sheets(write))
+        return [.change(write)]
+    }
+
+    /// What came of a change to a board's sheets. Once it is made, what the window said before goes, and what waited for
+    /// it goes on, after the name typed since is written; refused, it drops both, stops a quit waiting, and says why. An edit
+    /// asked for since is made in either case, and so are images dropped since added. Given again, it changes nothing.
+    public mutating func changed(_ completed: CompletedSheetWrite) -> [AppEffect] {
+        let (change, window) = (completed.write.change, completed.write.window)
+        let refusal: SheetRefusal? = if case .failure(let refusal) = completed.outcome { refusal } else { nil }
+        guard draftRouting.handWrites.contains(.sheets(completed.write)) else { return [] }
+        if refusal != nil { namesTypedSince[window] = nil }
+        let next = nextWrite(on: window)
+        guard let effects = draftRouting.ended(.sheets(completed.write), made: refusal == nil, next: next) else { return [] }
+        let news = refusal.map(change.news(of:)) ?? .sheetChanged
+        return [.changed(change, completed.outcome, on: window)]
+            + goOn(on: window, saying: news, with: next, made: refusal == nil) + follow(effects)
     }
 
     /// Saves the temporary board of the window `window` at `destination`, chosen in the Save panel. Nothing
-    /// for another window, as once the board was saved and its window replaced.
+    /// for another window, as once the board was saved and its window replaced. While a change to its sheets is being
+    /// made the board stays, and Save… asks again once that ended.
     public mutating func save(_ window: WindowID, to destination: ConfirmedDestination) -> [AppEffect] {
-        guard let id = windowRouting.draft(in: window) else { return [] }
+        guard let id = windowRouting.draft(in: window), !waits(.save, on: window) else { return [] }
         return begin(.save(to: destination), on: id)
     }
 
@@ -338,12 +694,12 @@ public struct AppRouting: ~Copyable, Sendable {
         startsExport(of: window) && !draftRouting.pictures.contains { $0.window == window && $0.isShare }
     }
 
-    /// Writes a PNG, for `use`, of the board of the window `window`, where the board is now. Nothing for a window with
-    /// no board, as once its temporary board was saved and the window replaced.
-    public mutating func picture(of window: WindowID, for use: BoardPicture.Use) -> [AppEffect] {
+    /// Writes a PNG, for `use`, of `sheet` on the board of the window `window`, where the board is now. Nothing for a
+    /// window with no board, as once its temporary board was saved and the window replaced.
+    public mutating func picture(of window: WindowID, showing sheet: PicturedSheet, for use: BoardPicture.Use) -> [AppEffect] {
         guard let board = board(in: window) else { return [] }
         if let id = windowRouting.draft(in: window), let kind = draftRouting.writes[id] { return say(.busy(kind), about: id) }
-        let picture = BoardPicture(of: board, in: window, for: use)
+        let picture = BoardPicture(of: sheet, on: board, in: window, for: use)
         guard draftRouting.begin(picture) else { return notMade(use, "Tack is about to quit", on: window) }
         return [.picture(picture)]
     }
@@ -360,7 +716,13 @@ public struct AppRouting: ~Copyable, Sendable {
             return [.offer(place, in: folder, on: picture.window, fromControls: fromControls)] + follow(effects)
         case .failure(let error):
             guard let effects = draftRouting.ended(picture, stopsQuit: !picture.isShare) else { return [] }
-            return notMade(picture.use, error.message, on: picture.window) + follow(effects)
+            let reason: String
+            if case .selection = picture.use, case .panelNotFound = error {
+                reason = "A picture you selected is no longer on that sheet. Select again."
+            } else {
+                reason = error.message
+            }
+            return notMade(picture.use, reason, on: picture.window) + follow(effects)
         }
     }
 
@@ -372,7 +734,7 @@ public struct AppRouting: ~Copyable, Sendable {
     /// No PNG for `use` was made of the board of the window `window`, for this reason.
     private mutating func notMade(_ use: BoardPicture.Use, _ reason: String, on window: WindowID) -> [AppEffect] {
         switch use {
-        case .export: sayLasting(.notExported(reason: reason), on: window)
+        case .export, .selection: sayLasting(.notExported(reason: reason), on: window)
         case .share: notShared(reason, on: window)
         }
     }
@@ -393,7 +755,7 @@ public struct AppRouting: ~Copyable, Sendable {
         let saving = draftRouting.isSaving
         let effects = follow(draftRouting.complete(completed), key: key)
         if saving, !draftRouting.isSaving { outdated = windowRouting.awaitingLookup.subtracting(held) }
-        return effects + lookUpHeld()
+        return effects + lookUpHeld() + discardPastedFiles()
     }
 
     /// What came of a copy of a saved board; `key` is as `completed` takes it. Given again, it changes
@@ -427,7 +789,8 @@ public struct AppRouting: ~Copyable, Sendable {
             case .withdraw(let question): given.append(.withdraw(question))
             case .closeWindow(let id), .trashed(let id): given += windowRouting.closeDraft(id).map(AppEffect.window)
             case .replyToQuit(let quits): given.append(.replyToQuit(quits))
-            case .added(let id, let round): given += say(.added(round.thumbnailWarnings), about: id)
+            case .added(let id, let round): given += say(.added(round.thumbnailWarnings), about: id) + dropped(round.pieces, on: id)
+            case .kept(let id, let pieces): given += dropped(pieces, on: id)
             case .addFailed(let id, let error, let commit):
                 given += say(.notAdded(error, commit), about: id)
                 if commit.next == .readAgain { given += readAgain(windowRouting.window(of: id)) }
@@ -457,6 +820,10 @@ public struct AppRouting: ~Copyable, Sendable {
         }
         failures = failures.filter { draftRouting.awaitsQuestion($0.key) }
         return given
+    }
+
+    private func dropped(_ pieces: SheetPieces?, on id: DraftID) -> [AppEffect] {
+        pieces.map { [.dropped($0, on: windowRouting.window(of: id))] } ?? []
     }
 
     private mutating func say(_ news: WindowNews, about id: DraftID) -> [AppEffect] {
@@ -555,9 +922,10 @@ public struct AppRouting: ~Copyable, Sendable {
         return windowRouting.readAgain(window, by: watch).map(AppEffect.window)
     }
 
-    /// The window `window` is to close: a temporary board's only once the board is settled, as
-    /// `DraftRouting.close` takes it.
+    /// The window `window` is to close: only once the change being made to its board's sheets is made, and a temporary
+    /// board's only once the board is settled, as `DraftRouting.close` takes it.
     public mutating func close(_ window: WindowID) -> Ending {
+        guard !waits(.close, on: window) else { return .later([]) }
         guard let id = windowRouting.draft(in: window) else { return .now }
         return .later(follow(draftRouting.close(id)))
     }
@@ -569,6 +937,7 @@ public struct AppRouting: ~Copyable, Sendable {
 
     /// The app is asked to quit, as `DraftRouting.requestQuit` takes it.
     public mutating func requestQuit() -> Ending {
+        wishes = [:]
         switch draftRouting.requestQuit() {
         case .now: return .now
         case .later(let effects): return .later(follow(effects))
@@ -597,6 +966,10 @@ public struct AppRouting: ~Copyable, Sendable {
 
     /// The window `window` closed, as `WindowRouting.closed` takes it.
     public mutating func closed(_ window: WindowID) -> [AppEffect] {
-        windowRouting.closed(window).map(AppEffect.window)
+        wishes[window] = nil
+        namesTypedSince[window] = nil
+        editsSince[window] = nil
+        dropsSince[window] = nil
+        return windowRouting.closed(window).map(AppEffect.window)
     }
 }

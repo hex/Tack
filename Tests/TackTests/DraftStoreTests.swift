@@ -778,7 +778,7 @@ func repeatedDropAddsItsRoundOnce() throws {
     #expect(try draft.lastDrop() == .committed(second.round.id))
 }
 
-@Test("A drop stopped after its record named its round and before the round committed is reported not committed by recovery and on reopening, and is added once when added again with that round id, after tack add added a round meanwhile")
+@Test("A drop stopped after its record named its round and before the round committed is reported not committed by recovery and on reopening, and is added once when added again with that round id; once tack add added a round meanwhile, it may have been removed, and is not added")
 func dropStoppedBeforeItsRoundIsAddedOnce() throws {
     let fixture = try DraftFixture()
     var held: Draft? = try fixture.store.createDraft([try fixture.image("a.png", shade: 1)]).draft
@@ -787,21 +787,141 @@ func dropStoppedBeforeItsRoundIsAddedOnce() throws {
     close(try #require(held).beginDrop(round))
     held = nil
     let boardPath = "\(fixture.store.folder(of: id).filePath)/Untitled.tack"
+    let boardFile = URL(filePath: "\(boardPath)/board.json")
+    let atBase = try fileBytes(boardFile.filePath)
     try writeImage(fixture.folder.path("cli.png"), width: 4, height: 4, shade: 7)
     #expect(try tack("add", boardPath, "cli.png", in: fixture.folder).status == 0)
 
     #expect(try fixture.store.recoverableDrafts()
-        == [FoundDraft(name: id.rawValue, state: .recoverable(revision: Revision(2), lastDrop: .notCommitted(round)))])
+        == [FoundDraft(name: id.rawValue, state: .recoverable(revision: Revision(2), lastDrop: .mayHaveBeenRemoved(round)))])
     let draft = try fixture.store.openDraft(id)
+    #expect(try draft.lastDrop() == .mayHaveBeenRemoved(round))
+    let image = try fixture.image("b.png", shade: 2)
+    let changed = try fileBytes(boardFile.filePath)
+    #expect(throws: DraftStoreError.notAddedAgain(.mayHaveBeenRemoved(round))) { try draft.appendRound([image], as: round) }
+    #expect(try fileBytes(boardFile.filePath) == changed)
+
+    try atBase.write(to: boardFile)
     #expect(try draft.lastDrop() == .notCommitted(round))
-    let added = try draft.appendRound([try fixture.image("b.png", shade: 2)], as: round)
+    let added = try draft.appendRound([image], as: round)
     let board = try BoardFolder.open(at: URL(filePath: boardPath)).read()
-    #expect(board.revision == Revision(3))
-    #expect(board.rounds.count == 3)
-    #expect(board.rounds[1].panels.count == 1)
-    #expect(board.rounds[2] == added.round)
+    #expect(board.revision == Revision(2))
+    #expect(board.rounds.count == 2)
+    #expect(board.rounds[1] == added.round)
     #expect(added.round.id == round)
     #expect(try draft.lastDrop() == .committed(round))
+}
+
+@Test("A scan tells a drop whose round is not on the board by the revision it began on: at that one it never committed, above it its round may have been removed, and below it the board went back, also to revision 0; a board nothing was ever added to is one still; a round is found on any sheet, also with fewer pictures than were dropped")
+func scanTellsWhatCameOfADrop() throws {
+    let fixture = try DraftFixture()
+    var held: Draft? = try fixture.store.createDraft([try fixture.image("a.png", shade: 1)]).draft
+    let id = try #require(held).id
+    let boardFile = try #require(held).boardURL.appending(path: "board.json")
+    let stored = try StoredBoard(boardFile.filePath)
+    let round = RoundID.generate()
+    /// Writes the board at `revision`, with the round of the drop on a second sheet when `half`, as another program would,
+    /// and gives what a scan finds then.
+    func found(at revision: Int, half: Bool = false) throws -> FoundState? {
+        var sheets = [stored.sheet]
+        if half {
+            var picture = try #require(((stored.sheet["rounds"] as? [[String: Any]])?[0]["panels"] as? [[String: Any]])?[0])
+            picture["id"] = PanelID.generate().rawValue
+            let rounds: [[String: Any]] = [["id": round.rawValue, "columns": 2, "panels": [picture]]]
+            sheets.append(["id": SheetID.generate().rawValue, "name": "Two", "rounds": rounds, "marks": [Any]()])
+        }
+        try JSONSerialization.data(withJSONObject: ["format": 3, "revision": revision, "sheets": sheets]).write(to: boardFile)
+        return try foundByName(fixture)[id.rawValue]
+    }
+    _ = try found(at: 7)
+    close(try #require(held).beginDrop(round))
+    held = nil
+
+    #expect(try found(at: 7) == .recoverable(revision: Revision(7), lastDrop: .notCommitted(round)))
+    #expect(try found(at: 8) == .recoverable(revision: Revision(8), lastDrop: .mayHaveBeenRemoved(round)))
+    #expect(try found(at: 0) == .problem(.boardRolledBack(revision: Revision(0), base: Revision(7))))
+    #expect(try found(at: 8, half: true) == .recoverable(revision: Revision(8), lastDrop: .committed(round)))
+
+    var untouched: Draft? = try fixture.store.reserveDraft()
+    let untouchedID = try #require(untouched).id
+    let board = try #require(untouched).createBoard()
+    try #require(untouched).writeRecord(DraftRecord(
+        id: untouchedID, created: Date(), state: .holding(board: board.inode, drop: .init(round: round, base: Revision(0)))))
+    untouched = nil
+    #expect(try foundByName(fixture)[untouchedID.rawValue] == .nothingAdded)
+}
+
+/// Adds `images` to `draft` as the round `round` again, off this thread, while this process holds the writer lock of its
+/// board, and runs `meanwhile` before it lets go of the lock: once `count` files are in the images folder, or after a
+/// moment when that never changes. Gives what came of it.
+private func addAgain(
+    _ images: [ImportRequest], as round: RoundID, on draft: Draft, storing count: Int, meanwhile: () throws -> Void
+) async throws -> Result<RoundAdded, any Error> {
+    let lock = open(draft.boardURL.filePath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try #require(lock >= 0 && flock(lock, LOCK_EX) == 0)
+    let again = Task.detached { Result { try draft.addAgain(images, as: round, to: .id(.initial)) } }
+    let deadline = ContinuousClock.now + .milliseconds(600)
+    while try listing(draft.boardURL.appending(path: "images").filePath).count < count, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try meanwhile()
+    close(lock)
+    return await again.value
+}
+
+@Test("A drop added again is refused when, once its images are stored, the board changed since the drop began, or the draft's record names another drop: the board stays as it was then, and none of its images is left")
+func dropAddedAgainIsDecidedUnderTheLock() async throws {
+    let fixture = try DraftFixture()
+    let draft = try fixture.store.createDraft([try fixture.image("a.png", shade: 1)]).draft
+    let boardFile = draft.boardURL.appending(path: "board.json")
+    let image = try fixture.image("b.png", shade: 2)
+    var stored = try StoredBoard(boardFile.filePath)
+    stored.revision = 7
+    try stored.json().write(to: boardFile)
+    let round = RoundID.generate()
+    close(try draft.beginDrop(round))
+    let images = try listing(draft.boardURL.appending(path: "images").filePath)
+
+    stored.revision = 8
+    let advanced = try stored.json()
+    let late = try await addAgain([image], as: round, on: draft, storing: images.count + 1) { try advanced.write(to: boardFile) }
+    #expect(throws: DraftStoreError.notAddedAgain(.mayHaveBeenRemoved(round))) { try late.get() }
+    #expect(try fileBytes(boardFile.filePath) == advanced)
+    #expect(try listing(draft.boardURL.appending(path: "images").filePath) == images)
+
+    stored.revision = 7
+    let before = try stored.json()
+    try before.write(to: boardFile)
+    let other = RoundID.generate()
+    let record = try draft.readRecord()
+    let replaced = try await addAgain([image], as: round, on: draft, storing: images.count + 1) {
+        try draft.writeRecord(DraftRecord(
+            id: draft.id, created: record.created,
+            state: .holding(board: identity(draft.boardURL.filePath)[1], drop: .init(round: other, base: Revision(7)))))
+    }
+    #expect(throws: DraftStoreError.notAddedAgain(.notCommitted(other))) { try replaced.get() }
+    #expect(try fileBytes(boardFile.filePath) == before)
+    #expect(try listing(draft.boardURL.appending(path: "images").filePath) == images)
+}
+
+@Test("A drop added again whose round was on the board when the add began, and is removed before the add has the board's writer lock, is not taken as added and not added")
+func dropRemovedWhileAddedAgainIsNotAdded() async throws {
+    let fixture = try DraftFixture()
+    let draft = try fixture.store.createDraft([try fixture.image("a.png", shade: 1)]).draft
+    let boardFile = draft.boardURL.appending(path: "board.json")
+    let without = try StoredBoard(boardFile.filePath)
+    let round = RoundID.generate()
+    let image = try fixture.image("b.png", shade: 2)
+    _ = try draft.appendRound([image], as: round)
+    let images = try listing(draft.boardURL.appending(path: "images").filePath)
+
+    var removed = without
+    removed.revision = 9
+    let left = try removed.json()
+    let again = try await addAgain([image], as: round, on: draft, storing: images.count + 1) { try left.write(to: boardFile) }
+    #expect(throws: DraftStoreError.notAddedAgain(.mayHaveBeenRemoved(round))) { try again.get() }
+    #expect(try fileBytes(boardFile.filePath) == left)
+    #expect(try listing(draft.boardURL.appending(path: "images").filePath) == images)
 }
 
 @Test("A drop is refused, naming why, by a board put in the place of the draft's and by a board.json older than the revision the last drop began on; both are left as they are")

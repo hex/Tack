@@ -91,17 +91,73 @@ struct UsageCase: CustomTestStringConvertible, Sendable {
     var testDescription: String { arguments.joined(separator: " ") }
 }
 
-private let addUsage = "usage: tack add <board.tack> [-c columns] <image[=Label]>..."
-private let exportUsage = "usage: tack export <board.tack> --width N|--panel ID [--no-marks] <output.png>"
+private let addUsage = "usage: tack add <board.tack> [--sheet NAME|--sheet-id ID|--new-sheet NAME] [-c columns] <image[=Label]>..."
+private let exportUsage = "usage: tack export <board.tack> [--sheet NAME|--sheet-id ID] --width N|--panel ID [--no-marks] <output.png>"
+private let commentsUsage = "usage: tack comments <board.tack> [--crop N <output.png>]"
+private let doneUsage = "usage: tack done <board.tack> <batch.json|->"
+private let waitUsage = "usage: tack wait <board.tack> [--timeout SECONDS|--replay N]"
 private let somePanel = "p-00000000-0000-4000-8000-000000000000"
 
 @Test("A malformed command line exits 2 with a usage error", arguments: [
-    UsageCase(arguments: [], message: "usage: tack new|add|list|mark|open|export <board.tack> ... Start with tack list <board.tack>."),
-    UsageCase(arguments: ["paint", "b.tack"], message: "unknown command \"paint\"; usage: tack new|add|list|mark|open|export <board.tack> ... Choose a command from this list."),
-    UsageCase(arguments: ["new"], message: "usage: tack new <board.tack>" + ". Supply one unused .tack path."),
-    UsageCase(arguments: ["list", "a.tack", "b.tack"], message: "usage: tack list <board.tack>" + ". Supply one existing .tack path."),
-    UsageCase(arguments: ["open"], message: "usage: tack open <board.tack>" + ". Supply one existing .tack path."),
-    UsageCase(arguments: ["mark", "b.tack"], message: "usage: tack mark <board.tack> <batch.json|->. Supply a board and a batch file or - for stdin."),
+    UsageCase(arguments: [], message: "usage: tack new|add|list|comments|mark|edit|wait|done|open|export <board.tack> ... Start with tack list <board.tack>."),
+    UsageCase(arguments: ["paint", "b.tack"], message: "unknown command \"paint\"; usage: tack new|add|list|comments|mark|edit|wait|done|open|export <board.tack> ... Choose a command from this list."),
+    UsageCase(arguments: ["new"], message: "usage: tack new <board.tack> [--sheet NAME]" + ". Supply one unused .tack path."),
+    UsageCase(arguments: ["list", "a.tack", "b.tack"], message: "usage: tack list <board.tack> [--sheet NAME|--sheet-id ID]" + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["open"], message: "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID]" + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["mark", "b.tack"], message: "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->. Supply a board and a batch file or - for stdin."),
+    UsageCase(arguments: ["mark", "b.tack", "--sheet", "Step 2"], message: "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->. Supply a board and a batch file or - for stdin."),
+    UsageCase(
+        arguments: ["edit", "b.tack", "--sheet", "X", "--sheet-id", "bad", "-"],
+        message: #"edit takes one of --sheet NAME and --sheet-id ID, got "--sheet X" and "--sheet-id bad". Keep only one sheet option."#),
+    UsageCase(
+        arguments: ["edit", "b.tack", "--sheet-id", "bad", "-"],
+        message: #"--sheet-id takes a sheet id such as s-00000000-0000-4000-8000-000000000000, got "bad". Copy a sheet id from tack list '@board'."#),
+    UsageCase(arguments: ["list", "b.tack", "--sheet"], message: "--sheet takes a sheet's name, got nothing. Quote a name with a space, as in --sheet 'Step 2'."),
+    UsageCase(
+        arguments: ["list", "b.tack", "--sheet", "Step 2", "--sheet", "Step 3"],
+        message: #"list takes one of --sheet NAME and --sheet-id ID, got "--sheet Step 2" and "--sheet Step 3". Keep only one sheet option."#),
+    UsageCase(
+        arguments: ["add", "--sheet-id", "Step 2", "-c", "2", "b.tack", "a.png"],
+        message: #"--sheet-id takes a sheet id such as s-00000000-0000-4000-8000-000000000000, got "Step 2". Copy a sheet id from tack list '@board'."#),
+    UsageCase(
+        arguments: ["add", "b.tack", "--sheet", "Step 2", "--new-sheet", "Step 3", "a.png"],
+        message: #"add takes one of --sheet NAME, --sheet-id ID and --new-sheet NAME, got "--sheet Step 2" and "--new-sheet Step 3". Keep only one sheet option."#),
+    UsageCase(
+        arguments: ["export", "b.tack", "--new-sheet", "Step 2", "--width", "100", "out.png"],
+        message: "unknown option \"--new-sheet\"; " + exportUsage + ". Remove the option or put -- before paths starting with a dash."),
+    UsageCase(arguments: ["comments"], message: commentsUsage + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["comments", "b.tack", "--sheet", "X"], message: commentsUsage + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["comments", "b.tack", "--crop", "5"], message: commentsUsage + ". Supply a board, the number of a comment and an unused PNG path."),
+    UsageCase(
+        arguments: ["comments", "b.tack", "--sheet", "X", "--crop", "5", "pin.png"],
+        message: commentsUsage + ". Supply a board, the number of a comment and an unused PNG path."),
+    UsageCase(
+        arguments: ["comments", "b.tack", "--crop"],
+        message: "--crop takes the number of a comment, at least 1, got nothing. Copy it from tack comments '@board'."),
+    UsageCase(
+        arguments: ["comments", "b.tack", "--crop", "0", "pin.png"],
+        message: "--crop takes the number of a comment, at least 1, got \"0\". Copy it from tack comments '@board'."),
+    UsageCase(
+        arguments: ["comments", "--crop", "9223372036854775808", "b.tack", "pin.png"],
+        message: "--crop takes the number of a comment, at least 1, got \"9223372036854775808\". Copy it from tack comments '@board'."),
+    UsageCase(
+        arguments: ["comments", "b.tack", "--crop", "5", "--crop", "x", "pin.png"],
+        message: #"comments takes --crop N once, got "--crop 5" and "--crop x". Keep only one."#),
+    UsageCase(
+        arguments: ["comments", "b.tack", "--crop", "5", "pin.jpg"],
+        message: "the output of comments must end in .png, got \"pin.jpg\". Choose an unused path ending in .png."),
+    UsageCase(arguments: ["done"], message: doneUsage + ". Supply a board and a batch file or - for stdin."),
+    UsageCase(arguments: ["done", "b.tack"], message: doneUsage + ". Supply a board and a batch file or - for stdin."),
+    UsageCase(arguments: ["done", "b.tack", "--sheet", "X", "-"], message: doneUsage + ". Supply a board and a batch file or - for stdin."),
+    UsageCase(arguments: ["wait", "--timeout", "0"], message: waitUsage + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["wait", "--follow", "b.tack"], message: "unknown option \"--follow\"; " + waitUsage + ". Remove the option or put -- before a path starting with a dash."),
+    UsageCase(arguments: ["wait", "b.tack", "--timeout", "86401"], message: "--timeout takes a whole number of seconds from 0 to 86400, got \"86401\". Use --timeout 600 for ten minutes."),
+    UsageCase(arguments: ["wait", "b.tack", "--timeout", "-1"], message: "--timeout takes a whole number of seconds from 0 to 86400, got \"-1\". Use --timeout 600 for ten minutes."),
+    UsageCase(arguments: ["wait", "b.tack", "--timeout"], message: "--timeout takes a whole number of seconds from 0 to 86400, got nothing. Use --timeout 600 for ten minutes."),
+    UsageCase(arguments: ["wait", "b.tack", "--replay", "0"], message: "--replay takes the number of a batch, at least 1, got \"0\". Copy it from tack comments '@board'."),
+    UsageCase(
+        arguments: ["wait", "b.tack", "--replay", "3", "--timeout", "0"],
+        message: #"wait takes one of --timeout SECONDS and --replay N, got "--replay 3" and "--timeout 0". Keep only one."#),
     UsageCase(arguments: ["add", "b.tack"], message: addUsage + " Supply a board and at least one image."),
     UsageCase(arguments: ["add", "b.tack", "-c", "0", "a.png"], message: "-c takes a whole number of at least 1, got \"0\"" + ". Use -c 1 for one column."),
     UsageCase(arguments: ["add", "b.tack", "a.png", "-c"], message: "-c takes a whole number of at least 1, got nothing" + ". Use -c 1 for one column."),
@@ -151,13 +207,17 @@ func usageErrors(_ example: UsageCase) throws {
     #expect(result.stderr == errorLine("usage", message))
 }
 
-@Test("A bad export panel names the board before or after the selector")
+@Test("A bad export panel names the board and the sheet chosen, before or after the selector")
 func exportPanelCorrectionNamesBoard() throws {
     let folder = try TemporaryFolder()
     let cases = [
         (["export", "b.tack", "--panel", "x", "out.png"], "'\(folder.path("b.tack"))'"),
         (["export", "--panel", "x", "--no-marks", "/work/Sam's board.tack", "out.png"], "'/work/Sam'\\''s board.tack'"),
         (["export", "--panel", "x", "--", "-b.tack", "out.png"], "'\(folder.path("-b.tack"))'"),
+        (["export", "b.tack", "--sheet", "Bob's step", "--panel", "x", "out.png"], "'\(folder.path("b.tack"))' --sheet 'Bob'\\''s step'"),
+        (["export", "b.tack", "--panel", "x", "--sheet", "Step 2", "out.png"], "'\(folder.path("b.tack"))' --sheet 'Step 2'"),
+        (["export", "--panel", "x", "b.tack", "out.png", "--sheet-id", "s-00000000-0000-4000-8000-000000000002"],
+         "'\(folder.path("b.tack"))' --sheet-id s-00000000-0000-4000-8000-000000000002"),
     ]
     for (arguments, board) in cases {
         let message = "--panel takes a panel id such as p-00000000-0000-4000-8000-000000000000, got \"x\". Copy a panel id from tack list \(board) or, if it lists no panels, add an image with tack add first and list again."
