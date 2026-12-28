@@ -365,9 +365,9 @@ public enum TackError: Error, Equatable, Sendable {
         case .appNotFound(let command):
             "no Tack.app holds \(command); open needs the command in Tack.app/Contents/Helpers"
         case .appIDNotFound(let file, let problem):
-            "no bundle id in \(file): \(problem). Install Tack.app again and use the tack command in it, or open the board without --sheet or --sheet-id."
+            "no bundle id in \(file): \(problem). Install Tack.app again and use the tack command in it, or open the board without --sheet, --sheet-id or --panel."
         case .sheetNotRemembered(let domain):
-            "could not write the sheet to show into the defaults of \(domain), so nothing was opened. Check that your Preferences folder can be written, or open the board without --sheet or --sheet-id and click the sheet's tab."
+            "could not write the sheet to show into the defaults of \(domain), so nothing was opened. Check that your Preferences folder can be written, or open the board without --sheet, --sheet-id or --panel and click the sheet's tab."
         case .appLaunchFailed(let app, let board, let status, let detail):
             "open -g -a \(app) \(board) exited with status \(status)" + (detail.isEmpty ? "" : ": \(detail)")
         case .panelNotFound(let id, let place):

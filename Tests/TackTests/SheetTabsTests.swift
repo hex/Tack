@@ -958,6 +958,53 @@ func requestMadeWhileAnotherIsAnsweredIsShown() throws {
     #expect(w.tabs == [">Sheet 1", "Step 2"])
 }
 
+@Test("A picture asked for shows the sheet it is on, and the window gets it once, also when that sheet shows already. While something is typed or the window is busy it waits, as a sheet does only for what is typed, and a tab chosen takes its place. One the board does not have changes nothing and waits for a reading that has it")
+func pictureAskedForIsGivenOnce() throws {
+    var w = try SheetWindow()
+    try w.run("add", "w.tack", "--new-sheet", "Step 2", "a.png=B", "a.png=C")
+    let suite = w.folder.path("defaults"), url = URL(filePath: w.board)
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var memory = SheetMemory(ofBoardAt: url, isTemporary: false, in: defaults)
+    _ = memory.apply(.success(try readSnapshot(w.board)), to: &w.status, leaving: { nil })
+    let entries = try #require(SheetDefaults(ofBoardAt: url)), panels = try readSnapshot(w.board).board.panels
+    func ask(for picture: PanelID, staying: Bool = false, busy: Bool = false) throws -> PanelID? {
+        try entries.ask(for: picture, in: suite)
+        memory.askAgain()
+        _ = memory.apply(.success(try readSnapshot(w.board)), to: &w.status, staying: staying, busy: busy, leaving: { nil })
+        return memory.takePicture()
+    }
+    let (a, b, c) = (panels[0].id, panels[1].id, panels[2].id)
+
+    #expect(try ask(for: c) == c)
+    #expect(w.tabs == ["Sheet 1", ">Step 2"] && memory.answered == 1 && entries.request(in: defaults) == nil)
+    let again = memory.takePicture()
+    #expect(again == nil)
+
+    #expect(try ask(for: b, staying: true) == nil)
+    #expect(memory.waitingRequest(in: w.status) != nil && memory.answered == 1)
+    let update = memory.answer(in: &w.status, leaving: { nil }), late = memory.takePicture()
+    #expect(update == .unchanged && late == b && memory.answered == 2)
+
+    #expect(try ask(for: a, busy: true) == nil)
+    #expect(w.tabs == ["Sheet 1", ">Step 2"] && memory.waitsForPicture(in: w.status))
+    _ = memory.answer(in: &w.status, busy: true, leaving: { nil })
+    #expect(w.tabs == ["Sheet 1", ">Step 2"] && memory.answered == 2)
+    _ = memory.answer(in: &w.status, leaving: { nil })
+    #expect(memory.takePicture() == a && w.tabs == [">Sheet 1", "Step 2"] && !memory.waitsForPicture(in: w.status))
+    try entries.ask(for: try w.sheet("Step 2"), in: suite)
+    memory.askAgain()
+    _ = memory.apply(.success(try readSnapshot(w.board)), to: &w.status, busy: true, leaving: { nil })
+    #expect(w.tabs == ["Sheet 1", ">Step 2"] && memory.answered == 4)
+
+    #expect(try ask(for: a, staying: true) == nil)
+    _ = memory.choose(try w.sheet("Step 2"), in: &w.status, leaving: { nil })
+    #expect(memory.waitingRequest(in: w.status) == nil && entries.request(in: defaults) == nil)
+
+    #expect(try ask(for: .generate()) == nil)
+    #expect(w.tabs == ["Sheet 1", ">Step 2"] && memory.answered == 4 && entries.request(in: defaults) != nil)
+}
+
 @Test("A sheet asked for while numbers are typed does not show between them and the sheet chosen by hand, which takes its place; once the numbers are refused it waits on")
 func sheetChosenAfterNumbers() throws {
     var w = try SheetWindow()
@@ -1010,7 +1057,7 @@ func sheetMadeLeavesTheRequest() throws {
     let made = editing.takeNewSheet(in: w.status, answered: memory.answered)
     _ = memory.show(try #require(made), in: &w.status, leaving: { nil })
     #expect(w.tabs == ["Sheet 1", "Step 2", ">Sheet 2"])
-    #expect(entries.request(in: defaults)?.sheet == second)
+    #expect(entries.request(in: defaults)?.wanted == .sheet(second))
     memory.askAgain()
     _ = memory.apply(.success(try readSnapshot(w.board)), to: &w.status, leaving: { nil })
     #expect(w.tabs == ["Sheet 1", ">Step 2", "Sheet 2"])
@@ -1067,7 +1114,7 @@ func requestForAnotherBoardIsNotAnswered(isSavedThere: Bool) throws {
     #expect(memory.apply(.success(try readSnapshot(w.board)), to: &w.status, leaving: { view(3, 40, 60) })
         == (isSavedThere ? .back(to: view(3, 40, 60)) : .board(fit: true)))
     #expect(w.tabs == ["Sheet 1", ">Work"])
-    #expect(request.sheet == .initial && request.folder != w.status.shown?.folderID)
+    #expect(request.wanted == .sheet(.initial) && request.folder != w.status.shown?.folderID)
 }
 
 @Test("A sheet made and asked for while an older reading was on its way is shown by the reading its own request brings; one asked for that the board no longer has changes nothing, and the board reopens on the sheet its window showed last")
@@ -1759,4 +1806,19 @@ func aHiddenMarkDrawsNoPicture() throws {
     #expect(w.status.board?.sheets.last?.marks.map(\.shape).contains { if case .line(_, let stroke) = $0 { stroke.width.value == 3 } else { false } } == true)
     #expect(w.tabs == [">Sheet 1", "Y*"])
     #expect(try drawn("b") == [])
+}
+
+@Test("The keys 1 to 8 go to the first eight sheets in the order of the tabs, and the tabs of those say so")
+func keysOfSheets() throws {
+    let tabs = try rowTabs("01", "02", "03", "04", "05", "06", "07", "08", "09", shown: "02")
+    #expect(SheetKeys.number(tabs).map(\.number) == [1, 2, 3, 4, 5, 6, 7, 8, nil])
+    #expect(tabs.allSatisfy { $0.number == nil })
+    let sheets = try ["01", "02", "03", "04", "05", "06", "07", "08"].map(rowSheet)
+    #expect((1...8).map { SheetKeys.sheet($0, among: tabs) } == sheets)
+    // Zoom to Fit has 9, and there is no third sheet of two.
+    #expect(SheetKeys.sheet(9, among: tabs) == nil && SheetKeys.sheet(0, among: tabs) == nil)
+    #expect(SheetKeys.sheet(3, among: Array(tabs.prefix(2))) == nil)
+    // One sheet is shown already, and has nothing to say.
+    let only = Array(tabs.prefix(1))
+    #expect(SheetKeys.sheet(1, among: only) == nil && SheetKeys.number(only) == only)
 }

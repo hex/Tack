@@ -122,6 +122,41 @@ final class AppCoordinator {
             macCount: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput))
     }
 
+    private var commandHold = CommandHold()
+
+    /// Has the tabs in the key window say the keys of their sheets while Cmd is held, as `event` leaves it.
+    func followCommand(_ event: NSEvent) {
+        changeHold { hold in
+            switch event.type {
+            // Any event says that it is up, also one after a menu that kept its release to itself.
+            case _ where !event.modifierFlags.contains(.command): hold.letGo()
+            case .flagsChanged:
+                let isAlone = event.modifierFlags.isDisjoint(with: [.shift, .option, .control]) && NSEvent.pressedMouseButtons == 0
+                hold.press(alone: isAlone, at: event.timestamp)
+                DispatchQueue.main.asyncAfter(deadline: .now() + CommandHold.delay) { [weak self] in
+                    self?.changeHold { $0.look(at: ProcessInfo.processInfo.systemUptime) }
+                }
+            case .keyDown:
+                hold.key(goesToSheet: event.charactersIgnoringModifiers.flatMap(Int.init).map(SheetKeys.numbers.contains) ?? false)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown: hold.click()
+            default: break
+            }
+        }
+    }
+
+    /// The board's window `id` is not the key window any more, and does not hear Cmd let go.
+    func boardResignedKey(_ id: WindowID) {
+        changeHold { $0.letGo() }
+    }
+
+    private func changeHold(_ change: (inout CommandHold) -> Void) {
+        let before = commandHold.showsNumbers
+        change(&commandHold)
+        guard commandHold.showsNumbers != before else { return }
+        let key = commandHold.showsNumbers ? keyWindow() : nil
+        for (id, board) in boards { board.saysSheetKeys = id == key }
+    }
+
     /// The person clicked or scrolled in `window`.
     func touched(_ window: NSWindow?) {
         guard unseen?.badge != nil, let id = boards.first(where: { $0.value.window === window })?.key else { return }
@@ -218,6 +253,13 @@ final class AppCoordinator {
 
     func stepSheet(by step: Int) {
         keyWindow().flatMap { boards[$0] }?.stepSheet(by: step)
+    }
+
+    /// Whether the board in the key window has a sheet that Cmd with `number` goes to.
+    func hasSheet(numbered number: Int) -> Bool { keyWindow().flatMap { boards[$0] }?.hasSheet(numbered: number) ?? false }
+
+    func goToSheet(numbered number: Int) {
+        keyWindow().flatMap { boards[$0] }?.goToSheet(numbered: number)
     }
 
     /// Whether View > All Sheets acts on the key window, and whether that one shows them now.

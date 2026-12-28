@@ -636,6 +636,21 @@ public struct Board: Hashable, Sendable {
         }
     }
 
+    /// The sheet of those `target` means that has the picture `picture`: any of the board's for `only`. Fails as `sheet(_:at:)` does
+    /// for the others, and with panel-not-found when none has it.
+    func sheet(of picture: PanelID, on target: SheetTarget, at path: String) throws(TackError) -> BoardSheet {
+        let chosen = target == .only ? nil : try sheet(target, at: path)
+        guard let found = sheet(of: picture), chosen == nil || chosen?.id == found.id else {
+            throw .panelNotFound(id: picture, place: chosen.map { place(of: $0, at: path) } ?? SheetPlace(board: path, sheet: nil))
+        }
+        return found
+    }
+
+    /// The sheet that has the picture `picture`; nil when none has.
+    func sheet(of picture: PanelID) -> BoardSheet? {
+        sheets.first { $0.rounds.contains { $0.panels.contains { $0.id == picture } } }
+    }
+
     /// The sheet an add to `target` puts its round on: one of the board's, as `sheet(_:at:)` finds it, or
     /// an empty one the board does not have yet. Fails with duplicate-sheet when a sheet of the board
     /// has the new one's name.

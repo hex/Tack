@@ -37,12 +37,12 @@ private func run(_ command: Command) throws(TackError) -> any Encodable {
         let board = try folder.read()
         if target == .only, board.sheets.count > 1 { return SheetsOutput(folder: folder, board: board) }
         return ListOutput(folder: folder, revision: board.revision, sheet: try board.sheet(target, at: folder.path))
-    case .open(let boardURL, let argument):
+    case .open(let boardURL, let argument, let panel):
         let board = boardURL.path(percentEncoded: false)
         var found: (sheet: BoardSheet, defaults: SheetDefaults)?
-        if let argument {
+        if argument != nil || panel != nil {
             let target = try sheetTarget(argument)
-            found = try BoardFolder.open(at: boardURL).find(target)
+            found = try BoardFolder.open(at: boardURL).find(target, picture: panel)
         } else {
             // Only a missing board or a real name without .tack is refused here; the window shows
             // anything else wrong with it.
@@ -55,11 +55,12 @@ private func run(_ command: Command) throws(TackError) -> any Encodable {
         }
         let app = try enclosingApp()
         if let found {
-            // The window reads there which sheet to show, once it is asked for the board.
-            try found.defaults.ask(for: found.sheet.id, in: bundleID(ofAppAt: app))
+            // The window reads there which sheet or picture to show, once it is asked for the board.
+            let domain = try bundleID(ofAppAt: app)
+            if let panel { try found.defaults.ask(for: panel, in: domain) } else { try found.defaults.ask(for: found.sheet.id, in: domain) }
         }
         try openInBackground(board, with: app)
-        return OpenOutput(board: board, app: app, sheet: (found?.sheet).map(SheetOutput.init))
+        return OpenOutput(board: board, app: app, sheet: (found?.sheet).map(SheetOutput.init), panel: panel?.rawValue)
     case .export(let boardURL, let sheet, let selection, let drawingMarks, let outputURL):
         let target = try sheetTarget(sheet)
         let folder = try BoardFolder.open(at: boardURL)
@@ -149,8 +150,10 @@ private struct EditOutput: Encodable {
 private struct OpenOutput: Encodable {
     let board: String
     let app: String
-    /// The sheet the window is to show; no such key when the command line chose none.
+    /// The sheet the window is to show; no such key when the command line chose neither one nor a panel.
     let sheet: SheetOutput?
+    /// The panel to fill the window with; no such key when the command line chose none.
+    let panel: String?
 }
 
 private struct ExportOutput: Encodable {

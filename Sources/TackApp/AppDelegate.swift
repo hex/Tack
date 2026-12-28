@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ]
         _ = NSEvent.addLocalMonitorForEvents(matching: input) { [coordinator] event in
             coordinator.gotInput()
+            coordinator.followCommand(event)
             return event
         }
         // A click or a scroll in a window that is key already tells the coordinator of no other change.
@@ -100,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(copyBoardPath(_:)), #selector(revealBoard(_:)): coordinator.showsBoard
         case #selector(previousSheet(_:)): coordinator.hasSheet(by: -1)
         case #selector(nextSheet(_:)): coordinator.hasSheet(by: 1)
+        case #selector(goToSheet(_:)): coordinator.hasSheet(numbered: item.tag)
         case #selector(toggleAllSheets(_:)): coordinator.hasAllSheets
         case #selector(toggleComments(_:)): coordinator.hasComments
         case #selector(showObjects(_:)): coordinator.hasObjects
@@ -248,6 +250,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// View > Next Sheet.
     @objc func nextSheet(_ sender: Any?) {
         coordinator.stepSheet(by: 1)
+    }
+
+    /// Cmd-1 to Cmd-8, whose number is the tag of `sender`.
+    @objc func goToSheet(_ sender: NSMenuItem) {
+        coordinator.goToSheet(numbered: sender.tag)
     }
 
     /// View > All Sheets.

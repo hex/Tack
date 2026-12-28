@@ -33,7 +33,8 @@ enum Command {
     case new(board: URL, sheet: String?)
     case add(board: URL, target: AddArgument, columns: ColumnCount?, images: [String])
     case list(board: URL, sheet: SheetArgument?)
-    case open(board: URL, sheet: SheetArgument?)
+    /// `panel` is on the sheet chosen, or on any when none is.
+    case open(board: URL, sheet: SheetArgument?, panel: PanelID?)
     case export(board: URL, sheet: SheetArgument?, selection: ExportSelection, drawingMarks: Bool, output: URL)
     case mark(board: URL, sheet: SheetArgument?, input: MarkInput)
     case edit(board: URL, sheet: SheetArgument?, input: MarkInput)
@@ -49,7 +50,7 @@ enum Usage {
     static let new = "usage: tack new <board.tack> [--sheet NAME]"
     static let add = "usage: tack add <board.tack> [--sheet NAME|--sheet-id ID|--new-sheet NAME] [-c columns] <image[=Label]>..."
     static let list = "usage: tack list <board.tack> [--sheet NAME|--sheet-id ID]"
-    static let open = "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID]"
+    static let open = "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID] [--panel ID]"
     static let export = "usage: tack export <board.tack> [--sheet NAME|--sheet-id ID] --width N|--panel ID [--no-marks] <output.png>"
     static let mark = "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->"
     static let edit = "usage: tack edit <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->"
@@ -69,17 +70,22 @@ func parseCommand(_ arguments: [String]) throws(UsageError) -> Command {
         guard rest.count == 1 else { throw UsageError(message: Usage.new + ". Supply one unused .tack path.") }
         return .new(board: absoluteURL(rest[0]), sheet: nil)
     case "list":
-        let (sheet, others) = try parseSheet(after: rest.first, in: rest.dropFirst(), of: name, usage: Usage.list)
+        let (sheet, _, others) = try parseSheet(after: rest.first, in: rest.dropFirst(), of: name, usage: Usage.list)
         guard let board = rest.first, others.isEmpty else {
             throw UsageError(message: Usage.list + ". Supply one existing .tack path.")
         }
         return .list(board: absoluteURL(board), sheet: sheet)
     case "open":
-        let (sheet, others) = try parseSheet(after: rest.first, in: rest.dropFirst(), of: name, usage: Usage.open)
+        let (sheet, panels, others) = try parseSheet(after: rest.first, in: rest.dropFirst(), of: name, usage: Usage.open)
+        guard panels.count < 2 else {
+            let (first, second) = (asWritten("--panel", panels[0]), asWritten("--panel", panels[1]))
+            throw UsageError(message: "open takes --panel ID once, got \"\(first)\" and \"\(second)\". Keep only one.")
+        }
         guard let board = rest.first, others.isEmpty else {
             throw UsageError(message: Usage.open + ". Supply one existing .tack path.")
         }
-        return .open(board: absoluteURL(board), sheet: sheet)
+        let panel = if let value = panels.first { try panelID(value, board: board, sheet: sheet) } else { nil as PanelID? }
+        return .open(board: absoluteURL(board), sheet: sheet, panel: panel)
     case "add":
         return try parseAdd(rest)
     case "export":
@@ -107,8 +113,8 @@ private func parseBatch(
     _ arguments: [String], of command: String, usage: String
 ) throws(UsageError) -> (board: URL, sheet: SheetArgument?, input: MarkInput) {
     // The second of two arguments is the batch, whatever it is called: a file named --sheet too.
-    let (sheet, others) = arguments.count == 2
-        ? (nil, [arguments[1]]) : try parseSheet(after: arguments.first, in: arguments.dropFirst(), of: command, usage: usage)
+    let (sheet, _, others) = arguments.count == 2
+        ? (nil, [], [arguments[1]]) : try parseSheet(after: arguments.first, in: arguments.dropFirst(), of: command, usage: usage)
     guard let board = arguments.first, others.count == 1 else {
         throw UsageError(message: usage + ". Supply a board and a batch file or - for stdin.")
     }
@@ -178,26 +184,29 @@ private func listCommand(_ argument: String?, sheet: SheetArgument? = nil) -> St
     argument.map { markListCommand(absoluteURL($0).filePath, sheet: sheet?.target ?? .only) } ?? "tack list <board.tack>"
 }
 
-/// The sheet that `arguments`, those after the board of `command`, choose and the others, in order. The
-/// option may come anywhere among them; `--` ends options.
+/// The sheet that `arguments`, those after the board of `command`, choose, for open the argument after each
+/// `--panel`, nil when that is last, and the others, in order. The options may come anywhere among them; `--` ends options.
 private func parseSheet(
     after board: String?, in arguments: ArraySlice<String>, of command: String, usage: String
-) throws(UsageError) -> (sheet: SheetArgument?, others: [String]) {
+) throws(UsageError) -> (sheet: SheetArgument?, panels: [String?], others: [String]) {
     var option = SheetOption(of: command)
+    var panels: [String?] = []
     var others: [String] = []
     var remaining = arguments
     while let argument = remaining.popFirst() {
         if argument == "--" {
-            return (option.sheet, others + remaining)
+            return (option.sheet, panels, others + remaining)
         } else if option.takes(argument) {
             try option.read(argument, value: remaining.popFirst(), board: board)
+        } else if command == "open", argument == "--panel" {
+            panels.append(remaining.popFirst())
         } else if argument.hasPrefix("-"), argument != "-" {
             throw UsageError(message: "unknown option \"\(argument)\"; " + usage + ". Remove the option or put -- before a path starting with a dash.")
         } else {
             others.append(argument)
         }
     }
-    return (option.sheet, others)
+    return (option.sheet, panels, others)
 }
 
 /// The board, and `--crop N` with its output when wanted, which may come before or after the board; `--` ends options. A second
@@ -400,8 +409,13 @@ private func exportSelection(
         }
         return .board(width: width)
     }
+    return .panel(try panelID(value, board: board, sheet: sheet))
+}
+
+/// Reads `--panel`'s panel id, as `exportSelection` does.
+private func panelID(_ value: String?, board: String?, sheet: SheetArgument?) throws(UsageError) -> PanelID {
     let expected = "--panel takes a panel id such as p-00000000-0000-4000-8000-000000000000, got "
-    if let value, let id = PanelID(rawValue: value) { return .panel(id) }
+    if let value, let id = PanelID(rawValue: value) { return id }
     let list = listCommand(board, sheet: sheet)
     let found = value.map { "\"\($0)\"" } ?? "nothing"
     throw UsageError(message: expected + found + ". Copy a panel id from \(list) or, if it lists no panels, add an image with tack add first and list again.")
@@ -597,14 +611,26 @@ extension Usage {
             Tack is starting, macOS can bring Tack forward. Success does not
             guarantee that the window could load the board.
             Pass --sheet or --sheet-id to have the window show that sheet,
-            also when it is open already. Without either, an earlier request
-            for a sheet can still take effect. Otherwise an open window
-            keeps the sheet it shows, a saved board opens on the one it
-            showed last, and a temporary board on its first sheet.
+            also when it is open already.
+            Pass --panel with a panel id from tack list to point at one
+            picture: its sheet shows, and the picture is selected and fills
+            the window. Space goes back to where the window was on that
+            sheet. The picture waits while you type, drag or have a question
+            open in the window, and for 1.5 seconds after your last key,
+            click, scroll or pointer movement. A window in the background
+            skips those 1.5 seconds. If you chose a drawing tool on that
+            sheet, you keep it: the picture is not selected and Space does
+            not go back. On a board with several sheets, tack list gives
+            the ids of one sheet at a time, with --sheet or --sheet-id.
+            Without any of these, an earlier request can still take effect.
+            Otherwise an open window keeps the sheet it shows, a saved board
+            opens on the one it showed last, and a temporary board on its
+            first sheet.
             In bench mode it shows the first sheet all the same.
 
             tack open review.tack
             tack open review.tack --sheet 'Step 2'
+            tack open review.tack --panel PANEL_ID
             """
         case "export":
             return """

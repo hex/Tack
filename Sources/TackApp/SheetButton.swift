@@ -201,3 +201,20 @@ func drawSheetPicture(
     NSColor.white.withAlphaComponent(line.brightness).setStroke()
     rim.stroke()
 }
+
+/// Draws `number`, that of the key that goes to a sheet, in a dark circle `side` wide in the middle of `frame`, the picture of the sheet.
+@MainActor
+func drawSheetNumber(_ number: Int, on frame: NSRect, side: Double) {
+    // Over a white picture white has 9 times the light of it.
+    NSColor.black.withAlphaComponent(0.72).setFill()
+    NSBezierPath(ovalIn: NSRect(x: frame.midX - side / 2, y: frame.midY - side / 2, width: side, height: side)).fill()
+    drawSheetNumber(number, at: NSPoint(x: frame.midX, y: frame.midY), fontSize: (side * 0.6).rounded())
+}
+
+/// Draws `number` with its middle at `point` of a flipped view.
+@MainActor
+func drawSheetNumber(_ number: Int, at point: NSPoint, fontSize: Double) {
+    let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+    let text = NSAttributedString(string: "\(number)", attributes: [.font: font, .foregroundColor: NSColor.white])
+    text.draw(at: NSPoint(x: point.x - text.size().width / 2, y: point.y + font.capHeight / 2 - font.ascender))
+}

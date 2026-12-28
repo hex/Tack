@@ -97,6 +97,16 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     private var memory: SheetMemory
     /// The name being typed in a tab, and the sheet the plus is making.
     private var editing = SheetEditing()
+    /// Whether the tabs say the keys that go to their sheets.
+    var saysSheetKeys = false {
+        didSet {
+            guard saysSheetKeys != oldValue else { return }
+            holdRow()
+            showTabs()
+        }
+    }
+    /// Whether the row of sheets at the bottom edge was opened to say the keys, and shuts with them.
+    private var isRowHeld = false
     /// The label being typed on the board, and the edits to undo and to make again.
     private var boardEditing: BoardEditing
     /// Whether the window says why the label typed was refused.
@@ -309,13 +319,18 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     private func apply(_ reading: Result<BoardSnapshot, TackError>, of watch: WatchGeneration) {
         guard watch == self.watch, watcher != nil else { return }
         let answered = memory.answered
-        let update = memory.apply(reading, to: &status, staying: isTyping, leaving: canvas.leaveSheet)
+        // A window that has not shown its board yet has nothing under the person's hands.
+        let isBusy = status.shown != nil && staysOnSheet
+        let update = memory.apply(reading, to: &status, staying: isTyping, busy: isBusy, leaving: canvas.leaveSheet)
         let news = editing.read(status)
         let wasInDoubt = boardEditing.isInDoubt
         boardEditing.read(status)
         show(update)
         showTabs()
-        if memory.answered > answered { closeAllSheets() }
+        if memory.answered > answered {
+            closeAllSheets()
+            showPictureAskedFor()
+        }
         showTyping()
         nameRoundMade()
         if wasInDoubt, !boardEditing.isInDoubt {
@@ -349,7 +364,9 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
         return NSEvent.pressedMouseButtons != 0 || !coordinator.isQuiet
     }
 
+    /// Shows a picture asked for, or else the sheet of new pictures, once the person's hands are off the window, and looks again until then.
     private func followPictures() {
+        if memory.waitsForPicture(in: status) { answerRequest() }
         if status.hasNewPictures {
             let update = memory.followPictures(in: &status, staying: staysOnSheet, leaving: canvas.leaveSheet)
             if update != .unchanged {
@@ -357,7 +374,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
                 show(update)
             }
         }
-        if !status.hasNewPictures {
+        if !status.hasNewPictures, !memory.waitsForPicture(in: status) {
             pictureTimer?.invalidate()
             pictureTimer = nil
         } else if pictureTimer == nil {
@@ -420,9 +437,23 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
         tabs.revealInRow()
     }
 
+    /// Opens a shut row at the bottom edge while its tabs say their keys, and leaves the keyboard where it is. The row stays when a name
+    /// is typed in it by the end.
+    private func holdRow() {
+        if saysSheetKeys {
+            guard allSheets == nil, tabs?.isOpen == false, sheetTabs.contains(where: { $0.number != nil }) else { return }
+            openRow()
+            isRowHeld = tabs?.place == .bottom
+        } else if isRowHeld {
+            if editing.field == nil { shutRow() }
+            isRowHeld = false
+        }
+    }
+
     /// Shuts the row of sheets, after the name being typed in it is written. The focus goes back to its button when it is
     /// still in the row.
     private func shutRow() {
+        isRowHeld = false
         commitName()
         guard let tabs, tabs.isOpen else { return }
         let hadFocus = tabs.rowHasFocus
@@ -469,10 +500,12 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
         showTabs()
     }
 
-    /// The sheet `step` tabs after the one shown. Nil past the ends, while a name is typed or a crop is chosen, and in bench mode, which
-    /// has no tabs.
+    /// Whether keys go to other sheets now: not while a name is typed or a crop is chosen, nor in bench mode, which has no tabs.
+    private var goesToSheets: Bool { tabs != nil && editing.field == nil && selecting?.isCropping != true }
+
+    /// The sheet `step` tabs after the one shown. Nil past the ends, and while keys go to none.
     private func sheet(by step: Int) -> SheetID? {
-        guard tabs != nil, editing.field == nil, selecting?.isCropping != true else { return nil }
+        guard goesToSheets else { return nil }
         let sheets = status.tabs
         guard let shown = sheets.firstIndex(where: \.isShown), sheets.indices.contains(shown + step) else { return nil }
         return sheets[shown + step].id
@@ -486,10 +519,27 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
         take(.choose(sheet))
     }
 
+    /// The sheet that Cmd with `number` goes to. Nil when there is none, and while keys go to none.
+    private func sheet(numbered number: Int) -> SheetID? { goesToSheets ? SheetKeys.sheet(number, among: status.tabs) : nil }
+
+    func hasSheet(numbered number: Int) -> Bool { sheet(numbered: number) != nil }
+
+    /// Shows the sheet that Cmd with `number` goes to, as a click on its tab does.
+    func goToSheet(numbered number: Int) {
+        guard let sheet = sheet(numbered: number) else { return }
+        take(.choose(sheet))
+    }
+
     private func showTabs() {
-        tabs?.show(editing.tabs(of: status), of: status.shown, naming: editing.field)
+        tabs?.show(sheetTabs, of: status.shown, naming: editing.field)
         showSheets()
-        if let allSheets, let snapshot = status.shown { allSheets.view.show(editing.tabs(of: status), of: snapshot) }
+        if let allSheets, let snapshot = status.shown { allSheets.view.show(sheetTabs, of: snapshot) }
+    }
+
+    /// What the tabs, and the tiles of All Sheets, say of the board's sheets.
+    private var sheetTabs: [SheetTab] {
+        let tabs = editing.tabs(of: status)
+        return saysSheetKeys && goesToSheets ? SheetKeys.number(tabs) : tabs
     }
 
     /// The sidebar, or the button and the open row at the bottom edge, are there with a board that was read, and away while
@@ -781,10 +831,19 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     private func answerRequest() {
         guard boardEditing.answersRequests, selecting?.isTypingNumbers != true else { return }
         let answered = memory.answered
-        let update = memory.answer(in: &status, leaving: canvas.leaveSheet)
+        let update = memory.answer(in: &status, busy: staysOnSheet, leaving: canvas.leaveSheet)
         guard memory.answered > answered else { return }
         show(update)
         closeAllSheets()
+        showPictureAskedFor()
+    }
+
+    /// Fills the window with the picture asked for, when the request just answered was for one.
+    private func showPictureAskedFor() {
+        guard let picture = memory.takePicture() else { return }
+        // The canvas of a window on its way to the screen may have no size yet, and then places nothing.
+        content.layoutSubtreeIfNeeded()
+        selecting?.fill(with: picture)
     }
 
     /// What a drag of `offer` over the window shows.
@@ -844,8 +903,10 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
             if isOfNote { refusedNote = edit }
         }
         let comment: Int64? = if case .comment(let change) = edit.change, case .success = outcome { change.comment.item.number } else { nil }
+        let answered = memory.answered
         showTyping(written: edit.selects == nil ? comment : nil)
-        if isOfNote, case .success = outcome { showWritten(edit) }
+        // What was asked for while the note was typed has the window now, and the note does not take it back.
+        if isOfNote, memory.answered == answered, case .success = outcome { showWritten(edit) }
         nameRoundMade()
         guard let selects = edit.selects else { return }
         let isWanted = stepping.map { $0.sheet == shownSheet && selecting?.isStill($0.selected) == true } ?? false
@@ -970,7 +1031,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     private func showAllSheets() {
         guard !showsAllSheets, let snapshot = status.shown else { return }
         shutRow()
-        let view = AllSheetsView(editing.tabs(of: status), of: snapshot) { [weak self] event in
+        let view = AllSheetsView(sheetTabs, of: snapshot) { [weak self] event in
             switch event {
             case .choose(let sheet): self?.take(.choose(sheet))
             case .makeSheet: self?.take(.makeSheet)
@@ -1003,6 +1064,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
             window.makeFirstResponder(isThere ? before : canvas)
         }
         view.removeFromSuperview()
+        holdRow()
     }
 
     /// Has `view` lie over the canvas, which then takes no input, and what else lies over it go; nil has all that back.
@@ -1237,6 +1299,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        coordinator.boardResignedKey(id)
         selecting?.cancelPress()
         comments?.cancelPress()
         tabs?.showFocus(inKeyWindow: false)

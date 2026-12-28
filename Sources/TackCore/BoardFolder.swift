@@ -203,16 +203,19 @@ public struct BoardFolder: Sendable {
         try BoardFile.parse(readFile(boardFile), file: boardFile)
     }
 
-    /// The sheet `target` means, and the board's entries in the app's defaults, both of the one folder at the board's path
-    /// now, held open meanwhile.
-    public func find(_ target: SheetTarget) throws(TackError) -> (sheet: BoardSheet, defaults: SheetDefaults) {
+    /// The sheet `target` means, or with `picture` the one of those that has it, and the board's entries in the app's
+    /// defaults, both of the one folder at the board's path now, held open meanwhile.
+    public func find(
+        _ target: SheetTarget, picture: PanelID? = nil
+    ) throws(TackError) -> (sheet: BoardSheet, defaults: SheetDefaults) {
         let root = Darwin.open(path, O_SEARCH | O_CLOEXEC)
         guard root >= 0 else {
             let failure = errno
             throw failure == ENOENT ? .boardNotFound(path: path) : .io(operation: "open", path: path, errno: failure)
         }
         defer { close(root) }
-        let sheet = try read(in: root).sheet(target, at: path)
+        let board = try read(in: root)
+        let sheet = if let picture { try board.sheet(of: picture, on: target, at: path) } else { try board.sheet(target, at: path) }
         guard let defaults = SheetDefaults(of: root, at: path) else { throw .boardNotFound(path: path) }
         return (sheet, defaults)
     }

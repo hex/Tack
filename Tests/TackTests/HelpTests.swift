@@ -13,7 +13,7 @@ func commandHelp() throws {
         ("edit", "usage: tack edit <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->"),
         ("wait", "usage: tack wait <board.tack> [--timeout SECONDS|--replay N]"),
         ("done", "usage: tack done <board.tack> <batch.json|->"),
-        ("open", "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID]"),
+        ("open", "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID] [--panel ID]"),
         ("export", "usage: tack export <board.tack> [--sheet NAME|--sheet-id ID] --width N|--panel ID [--no-marks] <output.png>"),
     ]
     let root = try tack("--help", in: folder)

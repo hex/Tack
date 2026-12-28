@@ -66,6 +66,7 @@ final class SheetCell: SheetButton {
     override func draw(_ dirtyRect: NSRect) {
         let brightness = tab.isShown ? 1 : 0.18
         drawPicture(in: pictureFrame, radius: form.pictureRadius, line: (tab.isShown ? 2 : 1, brightness))
+        if let number = tab.number { drawSheetNumber(number, on: pictureFrame, side: 28) }
         if tab.hasChanges { drawDot() }
         if typed == nil {
             drawName(in: nameFrame, .center)

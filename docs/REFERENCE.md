@@ -915,6 +915,29 @@ The command writes the requested sheet into the app's defaults (see
 or you choose one. A board that has taken this one's place at the path by then does not answer to it. In
 [bench mode](#bench-mode) the window shows the first sheet all the same.
 
+```sh
+tack open review.tack --panel p-59e3013e-6010-45fb-b467-a8bb90f9baca
+```
+
+With `--panel ID` the window points at one picture. It shows the sheet the picture is on, selects the picture and
+fills the window with it, as a double-click on it does. Space goes back to where the window was on that sheet, also
+after several pictures in a row.
+
+`tack list` gives the ids. On a board with several sheets it lists one sheet at a time, the one you choose with
+`--sheet` or `--sheet-id`. The output of `open` has the `sheet` key, and a `panel` key with the id. Add `--sheet` or
+`--sheet-id` to have `open` fail when the picture is on another sheet.
+
+In a window already open the picture waits until your hands are off it, as [new pictures](#live-updates) do: while
+you type, drag or have a question open, and for 1.5 seconds after your last key, click, scroll, pinch or pointer
+movement. A window in the background skips those 1.5 seconds. If you choose a tab before the picture shows, the
+window stays on the sheet you chose. If the picture moves to another sheet while it waits, the window shows it there.
+All Sheets closes at once.
+
+A comments card that has the keyboard keeps it, and Space goes back once the board has the keyboard again. If you chose
+a drawing tool and the picture is on the sheet shown, you keep the tool: the picture fills the window, but it is not
+selected and Space does not go back. If the picture is on another sheet, the tool changes to Select, as it does
+whenever the sheet changes.
+
 [Bench mode](#bench-mode) needs both `TACK_BENCH` and `TACK_BENCH_LOG`, the second an absolute
 path. `open` passes each one that is set on to the app with `/usr/bin/open --env NAME=VALUE`, and
 no other variable. With either variable set, the command asks no running Tack and runs `/usr/bin/open` at
@@ -925,11 +948,11 @@ from the command itself.
 look the path up, as inside a folder it may not search. Next it fails with `board-name` when the
 real name of the board folder, links resolved, does not end in `.tack`. Then it fails with
 `app-not-found` when no app holds the command, and with `app-launch-failed` when `/usr/bin/open`
-fails. Without a sheet it checks nothing inside the folder: a board with a missing or bad board.json still
+fails. Without a sheet or a panel it checks nothing inside the folder: a board with a missing or bad board.json still
 opens, and its window says why.
 
-With a sheet, `open` reads the board first, and fails as `list` does when it cannot, or with
-`sheet-not-found`. After `app-not-found` it fails with `app-id-not-found` when the app's `Info.plist` gives no
+With a sheet or a panel, `open` reads the board first, and fails as `list` does when it cannot, or with
+`sheet-not-found` or `panel-not-found`. After `app-not-found` it fails with `app-id-not-found` when the app's `Info.plist` gives no
 bundle identifier, then with `board-not-found` when another folder took the board's place meanwhile, and with
 `sheet-not-remembered` when it cannot write the app's defaults. None of these opens
 anything. When `/usr/bin/open` fails after that, the request stays with that folder until the window shows
@@ -1266,6 +1289,14 @@ sheet, Tack fits the whole sheet even if you have seen it before. The sheet you 
 A dot after a tab's name, or on the corner of its picture on the left and at the bottom, says that its images, labels or
 marks changed, or that the sheet was made, since the window last showed it. A new name alone brings no dot. Showing the sheet takes the dot away.
 
+Cmd-1 to Cmd-8 show the first eight sheets in the order of the tabs, as a click on the tab does. Hold Cmd alone for 0.3
+seconds and each of those tabs shows its number, on its picture or before its name. The numbers stay while you go from
+sheet to sheet, and go away when you let go of Cmd. Another shortcut hides them, or keeps them from showing, until you
+press Cmd again. So do Shift, Option and Control, and a mouse button pressed before the numbers show.
+
+A board with one sheet shows no numbers, and none show while you type a sheet's name or choose a crop. Cmd-1 to Cmd-8
+do nothing then.
+
 For VoiceOver the tabs are in a tab group named "Sheets". Each tab has the sheet's name, with "has changes" after it
 while it has the dot, and says whether it is selected. The field you type a name in is a text field named for the
 sheet, such as "Name of sheet ‘Step 2’", and the plus is a button named "New Sheet".
@@ -1319,6 +1350,9 @@ when you scroll back. The keys go on from that tab all the same: Left and Right 
 Return act on it, each scrolled into view first. When another program takes that tab's sheet off the board, they go on from
 the sheet shown. A name you type keeps the keyboard wherever its tab is.
 
+While you hold Cmd to see the [numbers of the sheets](#tabs), a shut row opens and the keyboard stays where it is. The
+row shuts when you let go of Cmd or click beside it. If you are typing a sheet's name in it when you let go, it stays open.
+
 The board stays where it is as the row opens and shuts, and goes on behind the row and the bar. Zoom to Fit uses the whole
 window below the row along the top edge. A message lies above the open row, or over it in a window too low for that. All
 Sheets shuts the row, and the button is hidden while it shows.
@@ -1341,7 +1375,7 @@ for its tile is cut in the middle; hold the pointer over the tile to see it in f
 large as the window has room for with all of them in view, up to 560 pt wide. Where that would leave them less than
 240 pt wide, they are at least that wide and scroll up and down.
 
-Click a tile to show its sheet. The last tile, New Sheet, works like the plus after the tabs. If you choose a
+Click a tile to show its sheet, or press Cmd and its [number](#tabs). The tiles show the numbers too while you hold Cmd. The last tile, New Sheet, works like the plus after the tabs. If you choose a
 sheet or the window answers a sheet request before the new sheet appears, it keeps that choice. A click on a
 tab, Previous Sheet, Next Sheet and `tack open` on the board, with a sheet or without, also go back to one sheet.
 So does a drop of images: they go to the sheet shown.
@@ -2200,6 +2234,8 @@ card or the open bottom row takes Escape first.
 | Picture > Move Before…, Move to Sheet… | [Moves](#moving-pictures-and-rounds) what is selected to the place, or to the sheet, chosen in its menu |
 | View > Previous Panel, Next Panel | Steps through panels in board order across rows and rounds, stopping at the first and last |
 | Shift-Cmd-[, Shift-Cmd-] (View > Previous Sheet, Next Sheet) | Shows the sheet before or after the one shown, stopping at the first and last |
+| Cmd-1 to Cmd-8 | Shows the first to the eighth sheet, in the order of the tabs |
+| Cmd held alone | Shows on each of those tabs [which number it has](#tabs) |
 | Shift-Cmd-\ (View > All Sheets) | Shows all the sheets at once, or the sheet shown again |
 | Left, Right, Up, Down with a tile of All Sheets focused | Moves the focus to the tile there; stops at the edges |
 | Space or Return with a tile of All Sheets focused | Shows the tile's sheet, or makes one with New Sheet |
@@ -2417,7 +2453,7 @@ The window follows its board folder. When board.json changes, the window reads i
   1.5 seconds after the last key, click, scroll, pinch or pointer movement. A window in the background
   or in the Dock skips that pause.
 - While it waits, new pictures on another sheet take the place of the ones it waits for. Choosing
-  a sheet or asking for one with `tack open --sheet` ends the wait. So does removing the sheet
+  a sheet or asking for one with `tack open --sheet`, or for a picture with `--panel`, ends the wait. So does removing the sheet
   or taking all those new pictures off it, with any that came to that sheet since.
 - A revision that changes only sheets not shown puts a dot on each new sheet and each whose
   images, labels or marks changed. A new sheet name alone brings no dot. Changes to marks
@@ -2597,7 +2633,7 @@ defaults write com.hexul.tack "NSWindow Frame /Users/me/review.tack" "100 200 12
 ```
 
 The app remembers the sheet each board's window showed last too, by the sheet's id under
-`Shown Sheet <board path>`. `tack open` writes the sheet you choose under `Asked Sheet <board path>`, with the device and
+`Shown Sheet <board path>`. `tack open` writes the sheet or the panel you choose under `Asked Sheet <board path>`, with the device and
 inode of the board's folder, where it stays until the window shows it or you choose a sheet. A temporary board's window
 remembers none: reopened after a crash it opens on its first sheet, or on one you chose with `tack open` that it had
 not shown yet.
@@ -3079,7 +3115,7 @@ For a repeated key over that limit, Tack reports `repeated key is a long string`
 | `thumbnail-size` | ImageIO reduced an image to a thumbnail size a thumbnail file does not allow; the message gives both sizes. Only in an add's `thumbnailFailures` |
 | `image-size-changed` | a stored image is not the size board.json gives it, as when its file was replaced by hand; the message names both sizes. In an add's `thumbnailFailures`, and from `export` and `comments --crop` |
 | `io` | A file system call failed. The message names the operation, path and system error. An unreadable batch gives `open` or `read` with its path or `stdin`. A board the waiter cannot write or does not own gives `wait`. If `add`, `mark`, `edit`, `wait` or `done` finds board.json changed or replaced under the lock, or another file in place of its temporary file, it stops before the rename. The message names `write` and board.json and says `changed by another process since Tack checked it`. A `flush` failure on the board folder comes after the rename |
-| `panel-not-found` | `export --panel`, a mark's `on` or an edit's `id` or `panels` names a picture absent from the sheet at that step |
+| `panel-not-found` | `export --panel`, `open --panel`, a mark's `on` or an edit's `id` or `panels` names a picture absent from the sheet at that step |
 | `round-not-found` | an edit's `id` or `round` names a round absent at that step, including one an earlier op emptied |
 | `empty-board` | `export --width` or a mark with `"on":"board"` when the sheet has zero width or height |
 | `export-too-large` | an export of a sheet or of the pictures selected would be more than 65536 px on a side or 67,108,864 px in all; the message gives its size |
@@ -3088,8 +3124,8 @@ For a repeated key over that limit, Tack reports `repeated key is a long string`
 | `export-render` | Core Graphics made no bitmap of the size of the export or the crop, or no image from the drawn bitmap; or a mark whose box reaches the output lies too far out, or is too large, to draw at the export's scale, and the message names the mark and the value |
 | `export-encode` | ImageIO did not write the PNG, and no write to its file failed |
 | `app-not-found` | `open` ran from a `tack` command that sits in no `.app` folder's `Contents/Helpers` folder; the message names the command, links resolved |
-| `app-id-not-found` | `open` with a sheet cannot read the app's `Info.plist`, or that file gives no bundle identifier; the message names it and says why |
-| `sheet-not-remembered` | `open` with a sheet cannot write the app's defaults, where the window reads which sheet to show; the message names them. The board was not opened |
+| `app-id-not-found` | `open` with a sheet or a panel cannot read the app's `Info.plist`, or that file gives no bundle identifier; the message names it and says why |
+| `sheet-not-remembered` | `open` with a sheet or a panel cannot write the app's defaults, where the window reads what to show; the message names them. The board was not opened |
 | `app-launch-failed` | `/usr/bin/open` could not start, with status -1 in the message, or exited with an error; the message gives its status and the error it printed |
 
 A jq path writes a key bare, as in `.columns`, when the key starts with `a`-`z`, `A`-`Z` or `_`

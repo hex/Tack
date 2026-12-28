@@ -103,7 +103,7 @@ private let somePanel = "p-00000000-0000-4000-8000-000000000000"
     UsageCase(arguments: ["paint", "b.tack"], message: "unknown command \"paint\"; usage: tack new|add|list|comments|mark|edit|wait|done|open|export <board.tack> ... Choose a command from this list."),
     UsageCase(arguments: ["new"], message: "usage: tack new <board.tack> [--sheet NAME]" + ". Supply one unused .tack path."),
     UsageCase(arguments: ["list", "a.tack", "b.tack"], message: "usage: tack list <board.tack> [--sheet NAME|--sheet-id ID]" + ". Supply one existing .tack path."),
-    UsageCase(arguments: ["open"], message: "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID]" + ". Supply one existing .tack path."),
+    UsageCase(arguments: ["open"], message: "usage: tack open <board.tack> [--sheet NAME|--sheet-id ID] [--panel ID]" + ". Supply one existing .tack path."),
     UsageCase(arguments: ["mark", "b.tack"], message: "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->. Supply a board and a batch file or - for stdin."),
     UsageCase(arguments: ["mark", "b.tack", "--sheet", "Step 2"], message: "usage: tack mark <board.tack> [--sheet NAME|--sheet-id ID] <batch.json|->. Supply a board and a batch file or - for stdin."),
     UsageCase(

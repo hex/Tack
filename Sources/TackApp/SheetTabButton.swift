@@ -51,6 +51,10 @@ final class SheetTabButton: SheetButton {
         return NSSize(width: leading + min(name, widestName) + Self.padding, height: height)
     }
 
+    private var pictureFrame: NSRect {
+        NSRect(origin: NSPoint(x: Self.pictureInset, y: Self.pictureInset), size: SheetPreview.size)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if tab.isShown {
             NSColor.white.withAlphaComponent(0.15).setFill()
@@ -58,8 +62,15 @@ final class SheetTabButton: SheetButton {
         }
         if showsPicture {
             drawPicture(
-                in: NSRect(origin: NSPoint(x: Self.pictureInset, y: Self.pictureInset), size: SheetPreview.size), radius: 5,
-                opacity: tab.isShown ? 1 : 0.85, line: tab.isShown ? (1.5, 0.82) : (1, 0.18))
+                in: pictureFrame, radius: 5, opacity: tab.isShown ? 1 : 0.85, line: tab.isShown ? (1.5, 0.82) : (1, 0.18))
+        }
+        if let number = tab.number {
+            if showsPicture {
+                drawSheetNumber(number, on: pictureFrame, side: 20)
+            } else {
+                // In the room before the name, which stays where it is.
+                drawSheetNumber(number, at: NSPoint(x: Self.padding / 2, y: bounds.midY), fontSize: 11)
+            }
         }
         if tab.hasChanges {
             NSColor.systemBlue.setFill()

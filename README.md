@@ -78,11 +78,12 @@ switch to change that later. A Tack you build yourself with `scripts/build-app` 
 
 - Ten [commands](docs/REFERENCE.md#commands) for agents and scripts, each with `--help`.
 - Named [sheets](docs/REFERENCE.md#sheets) on one board, as [tabs](docs/REFERENCE.md#tabs) or
-  [all at once](docs/REFERENCE.md#all-sheets).
+  [all at once](docs/REFERENCE.md#all-sheets). Cmd-1 to Cmd-8 go to the first eight.
 - [Arrows, lines, boxes, circles, pen strokes](docs/REFERENCE.md#drawing-by-hand) and [notes](docs/REFERENCE.md#notes), drawn in the
   window or with [`tack mark`](docs/REFERENCE.md#mark).
 - [Comments](docs/REFERENCE.md#comments-on-pictures) on a picture or on [one pixel](docs/REFERENCE.md#pins) of it, which an
   agent collects with [`tack wait`](docs/REFERENCE.md#wait).
+- One picture filling your window when an agent [points at it](docs/REFERENCE.md#open).
 - Pictures you can [move](docs/REFERENCE.md#moving-pictures-and-rounds), [place anywhere](docs/REFERENCE.md#placing-a-picture),
   [crop](docs/REFERENCE.md#cropping-a-picture), [turn, mirror](docs/REFERENCE.md#turning-and-mirroring-a-picture) and
   [scale](docs/REFERENCE.md#scaling-a-picture), in the window or with [`tack edit`](docs/REFERENCE.md#edit). The image files stay as they are.

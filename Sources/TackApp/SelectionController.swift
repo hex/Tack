@@ -344,6 +344,18 @@ final class SelectionController {
         if let frame { canvas.reveal(frame, in: clearArea()) }
     }
 
+    /// Selects `picture`, on the sheet shown, and has it fill the view, as a double-click on it does. A press under way is given up. While
+    /// a drawing tool is chosen nothing is selected, and no key goes back.
+    func fill(with picture: PanelID) {
+        cancelPress()
+        var next = selection
+        canvas.jump { next.fill(with: picture, from: $0, in: $1) }
+        guard choice == .select else { return }
+        select { $0 = next }
+        // Space goes back from the board alone. Words being typed and the comments keep the keyboard.
+        if ![.text, .comments].contains(holder(onBoard: false)) { focusCanvas() }
+    }
+
     /// Whether one picture is selected alone, to write a comment on.
     var hasPicture: Bool { if case .picture = selection.single { true } else { false } }
 

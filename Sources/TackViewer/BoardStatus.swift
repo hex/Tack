@@ -17,6 +17,8 @@ public struct SheetTab: Equatable, Sendable {
     public let isShown: Bool
     /// Whether the sheet's images or marks changed, or the sheet was made, since the window last showed it.
     public let hasChanges: Bool
+    /// The number of the key that goes to the sheet, while the tab says it.
+    public internal(set) var number: Int?
 
     /// The tab with `name` as its name.
     func renamed(_ name: SheetName) -> SheetTab {

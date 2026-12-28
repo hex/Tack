@@ -133,6 +133,14 @@ private func makeMainMenu() -> NSMenu {
     // The brace is the bracket with Shift.
     view.addItem(command("Previous Sheet", "arrow.left.square", #selector(AppDelegate.previousSheet(_:)), "{"))
     view.addItem(command("Next Sheet", "arrow.right.square", #selector(AppDelegate.nextSheet(_:)), "}"))
+    // The tabs say these keys while Cmd is held.
+    for number in SheetKeys.numbers {
+        let item = command("Sheet \(number)", "\(number).square", #selector(AppDelegate.goToSheet(_:)), "\(number)")
+        item.tag = number
+        item.isHidden = true
+        item.allowsKeyEquivalentWhenHidden = true
+        view.addItem(item)
+    }
     view.addItem(command("All Sheets", "square.grid.2x2", #selector(AppDelegate.toggleAllSheets(_:)), "|"))
     view.addItem(command("Comments", "bubble.left", #selector(AppDelegate.toggleComments(_:))))
     view.addItem(command("Show Objects", "square.3.layers.3d", #selector(AppDelegate.showObjects(_:))))

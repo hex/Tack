@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 
 /// The entries of the app's defaults that say which sheet of a board its window shows: the one it showed last, a sheet's
-/// id, which the app writes, and the one `tack open` asked for, a `SheetRequest`, which the command writes and the app
-/// takes out once it showed it. The app and whatever else reads or writes them go through here.
+/// id, which the app writes, and the sheet or the picture `tack open` asked for, a `SheetRequest`, which the command writes
+/// and the app takes out once it showed it. The app and whatever else reads or writes them go through here.
 public struct SheetDefaults: Sendable {
     /// The board's folder, whose real path the keys hold: both come from one look at the folder, held open.
     public let folder: FileID
@@ -38,10 +38,19 @@ public struct SheetDefaults: Sendable {
     /// Fails as `FileID.confirmBoard(at:)` does when the board's path leads to another folder by now, and with
     /// sheet-not-remembered when the defaults cannot be written.
     public func ask(for sheet: SheetID, in domain: String) throws(TackError) {
+        try ask(for: .sheet(sheet), in: domain)
+    }
+
+    /// Asks for `picture`, on whatever sheet it is then, as `ask` does for a sheet.
+    public func ask(for picture: PanelID, in domain: String) throws(TackError) {
+        try ask(for: .picture(picture), in: domain)
+    }
+
+    private func ask(for wanted: SheetRequest.Wanted, in domain: String) throws(TackError) {
         try folder.confirmBoard(at: board)
         let defaults = domain as CFString
         CFPreferencesSetValue(
-            askedKey as CFString, SheetRequest(sheet: sheet, folder: folder).entry as CFDictionary, defaults,
+            askedKey as CFString, SheetRequest(wanted: wanted, folder: folder).entry as CFDictionary, defaults,
             kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         guard CFPreferencesSynchronize(defaults, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else {
             throw .sheetNotRemembered(domain: domain)
@@ -61,28 +70,52 @@ public struct SheetDefaults: Sendable {
     }
 }
 
-/// A sheet asked for, with the folder of the board it was found on: another board can be at the path the request is kept
-/// under by the time it is read, with a sheet of the same id.
+/// A sheet or a picture asked for, with the folder of the board it was found on: another board can be at the path the request
+/// is kept under by the time it is read, with a sheet of the same id.
 public struct SheetRequest: Equatable, Sendable {
-    public let sheet: SheetID
+    public enum Wanted: Equatable, Sendable {
+        case sheet(SheetID)
+        /// A picture, and the sheet it is on.
+        case picture(PanelID)
+    }
+
+    public let wanted: Wanted
     public let folder: FileID
 
-    init(sheet: SheetID, folder: FileID) {
-        self.sheet = sheet
+    init(wanted: Wanted, folder: FileID) {
+        self.wanted = wanted
         self.folder = folder
+    }
+
+    /// The picture asked for; nil when a sheet is.
+    public var picture: PanelID? {
+        if case .picture(let picture) = wanted { picture } else { nil }
+    }
+
+    /// The sheet of `board` to show; nil when it does not have what is asked for.
+    public func sheet(on board: Board) -> SheetID? {
+        switch wanted {
+        case .sheet(let sheet): board.sheets.contains { $0.id == sheet } ? sheet : nil
+        case .picture(let picture): board.sheet(of: picture)?.id
+        }
     }
 
     /// The request as the defaults hold it.
     var entry: [String: String] {
-        ["sheet": sheet.rawValue, "device": String(folder.device), "inode": String(folder.inode)]
+        let (key, id) = switch wanted {
+        case .sheet(let sheet): ("sheet", sheet.rawValue)
+        case .picture(let picture): ("picture", picture.rawValue)
+        }
+        return [key: id, "device": String(folder.device), "inode": String(folder.inode)]
     }
 
     /// Nil when `entry` is not one that `SheetRequest.entry` makes.
     init?(entry: Any?) {
         guard let entry = entry as? [String: String], entry.count == 3,
-              let sheet = entry["sheet"].flatMap(SheetID.init(rawValue:)),
+              let wanted = entry["sheet"].flatMap(SheetID.init(rawValue:)).map(Wanted.sheet)
+                  ?? entry["picture"].flatMap(PanelID.init(rawValue:)).map(Wanted.picture),
               let device = entry["device"].flatMap({ dev_t($0) }), let inode = entry["inode"].flatMap({ ino_t($0) })
         else { return nil }
-        self.init(sheet: sheet, folder: FileID(device: device, inode: inode))
+        self.init(wanted: wanted, folder: FileID(device: device, inode: inode))
     }
 }

@@ -135,6 +135,32 @@ func rectangleSelectsAndSpaceFits() throws {
     expectClose(try fit(from: half), scale: scale, offset: (20, 400 - 224 * scale))
 }
 
+@Test("A picture pointed at from outside is selected and fills the view, and Space goes back to where the view was: also after several, one after another, and after the same one twice. A press under way is given up. A picture the sheet does not have changes nothing")
+func picturePointedAtFillsTheView() throws {
+    let five = FivePictures()
+    var selection = BoardSelection()
+    selection.read(five.sheet(), in: five.folder)
+    let half = Camera(scale: 0.5, offset: DevicePoint(x: 100, y: 100))
+    func point(at label: String, from camera: Camera) throws -> Camera {
+        let picture = try #require(five.panels.first { $0.label == label }).id
+        let next = selection.fill(with: picture, from: camera, in: view)
+        return try #require(next)
+    }
+    selection.press(at: ViewPoint(x: 440, y: 160), in: five.drawn(by: half), holding: .none, clicks: 1)
+    #expect(selection.isPressing)
+    let onA = try point(at: "A", from: half)
+    expectClose(onA, scale: 2.9, offset: (20, 63.6))
+    #expect(five.letters(selection) == "A led by A" && !selection.isPressing)
+    let onB = try point(at: "B", from: onA)
+    expectClose(onB, scale: 2.9, offset: (-1372, 63.6))
+    expectClose(try point(at: "B", from: onB), scale: 2.9, offset: (-1372, 63.6))
+    let back = selection.toggleFit(from: onB, in: view)
+    expectClose(try #require(back), scale: 0.5, offset: (100, 100))
+
+    let gone = selection.fill(with: .generate(), from: half, in: view)
+    #expect(gone == nil && five.letters(selection) == "B led by B")
+}
+
 @Test("A click outside the picture that fills the view goes back to where the view was: on the ground with nothing selected, on another picture with that one selected. The board moves under the pointer then, so the click after it of a double-click does nothing. A click on the picture itself, one with Command or Shift on another, a drag, and a click once the view was moved by hand leave the view where it is, and so does one on a picture of the round that fills it")
 func clickOutsideGoesBack() throws {
     let five = FivePictures()

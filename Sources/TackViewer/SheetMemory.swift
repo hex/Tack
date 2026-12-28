@@ -13,6 +13,8 @@ public struct SheetMemory {
     private var isAskedFor = true
     /// How many requests for a sheet the window answered.
     public private(set) var answered = 0
+    /// The picture the last request answered asked for, until the window takes it.
+    private var picture: PanelID?
 
     public init(ofBoardAt board: URL, isTemporary: Bool, in defaults: UserDefaults?) {
         self.board = board
@@ -34,13 +36,14 @@ public struct SheetMemory {
     /// Applies `reading` to `status`, what the window shows, and gives what changed. The first good one since the board
     /// was asked for shows the sheet asked for, when the board has it. `leaving` gives where the view leaves the sheet on
     /// screen, and is called only when another one takes its place. While the window is `staying` on the sheet it shows, one
-    /// asked for that is another waits for `answer`.
+    /// asked for that is another waits for `answer`, and a picture asked for also while the window is `busy` under the person's hands.
     public mutating func apply(
-        _ reading: Result<BoardSnapshot, TackError>, to status: inout BoardStatus, staying: Bool = false,
+        _ reading: Result<BoardSnapshot, TackError>, to status: inout BoardStatus, staying: Bool = false, busy: Bool = false,
         leaving: () -> SheetView?
     ) -> BoardStatus.Update {
         let update = status.apply(reading)
-        guard !staying || waitingRequest(in: status) == nil else {
+        let isHeld = staying ? waitingRequest(in: status) != nil : busy && waitsForPicture(in: status)
+        guard !isHeld else {
             status.stopWaiting()
             remember(status)
             return update
@@ -48,12 +51,25 @@ public struct SheetMemory {
         return answer(in: &status, after: update, leaving: leaving)
     }
 
-    /// The sheet asked for that `status` can show and does not; nil when there is none.
+    /// The sheet asked for that `status` can show and does not, or that of a picture asked for, also when it shows; nil when there
+    /// is none.
     public func waitingRequest(in status: BoardStatus) -> SheetID? {
-        guard isAskedFor, status.problem == nil, let request = request(of: status.shown), request.sheet != status.shownSheet?.id,
-              status.board?.sheets.contains(where: { $0.id == request.sheet }) == true
+        guard isAskedFor, status.problem == nil, let request = request(of: status.shown), let board = status.board,
+              let sheet = request.sheet(on: board), sheet != status.shownSheet?.id || request.picture != nil
         else { return nil }
-        return request.sheet
+        return sheet
+    }
+
+    /// Whether a picture asked for waits that `status` can show.
+    public func waitsForPicture(in status: BoardStatus) -> Bool {
+        waitingRequest(in: status) != nil && request(of: status.shown)?.picture != nil
+    }
+
+    /// The picture to fill the window with, once its sheet shows: that of the request just answered, once. Nil when it asked for
+    /// a sheet alone.
+    public mutating func takePicture() -> PanelID? {
+        defer { picture = nil }
+        return picture
     }
 
     /// Follows pictures once the window is free. A sheet asked for by name or id goes first.
@@ -64,9 +80,9 @@ public struct SheetMemory {
         return update
     }
 
-    /// Shows the sheet asked for in `status`, when there is one that waits. `leaving` is as `apply` takes it.
-    public mutating func answer(in status: inout BoardStatus, leaving: () -> SheetView?) -> BoardStatus.Update {
-        guard waitingRequest(in: status) != nil else { return .unchanged }
+    /// Shows the sheet asked for in `status`, when there is one that waits. `busy` and `leaving` are as `apply` takes them.
+    public mutating func answer(in status: inout BoardStatus, busy: Bool = false, leaving: () -> SheetView?) -> BoardStatus.Update {
+        guard waitingRequest(in: status) != nil, !busy || !waitsForPicture(in: status) else { return .unchanged }
         return answer(in: &status, after: .unchanged, leaving: leaving)
     }
 
@@ -77,19 +93,20 @@ public struct SheetMemory {
         var update = update
         if isAskedFor, status.problem == nil {
             isAskedFor = false
-            // A reading from before the sheet was made leaves the request to the reading its own opening brings.
-            if let request = request(of: status.shown), status.board?.sheets.contains(where: { $0.id == request.sheet }) == true {
+            // A reading from before the sheet or the picture was made leaves the request to the reading its own opening brings.
+            if let request = request(of: status.shown), let board = status.board, let sheet = request.sheet(on: board) {
                 status.stopWaiting()
-                if request.sheet != status.shownSheet?.id {
+                if sheet != status.shownSheet?.id {
                     // The view is on the sheet left, unless the reading itself brought that one, or its first images.
                     let view = switch update {
                     case .unchanged, .problemChanged, .sheetKept, .board(fit: false): leaving()
                     case .board(fit: true): nil as SheetView?
                     case .back(let view): view
                     }
-                    update = status.select(request.sheet, leaving: view)
+                    update = status.select(sheet, leaving: view)
                 }
                 end(request)
+                picture = request.picture
                 answered += 1
             }
         }

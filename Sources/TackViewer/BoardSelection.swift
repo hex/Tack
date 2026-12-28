@@ -799,6 +799,18 @@ public struct BoardSelection: Sendable {
         return .fitting(frame, in: viewport)
     }
 
+    /// Selects `picture` and gives where the view goes from `camera` to have it fill the view, as `toggleFit` does. What filled it
+    /// already leaves the way back to where the view was before that. A press under way is given up. Nil when the sheet does not have it.
+    public mutating func fill(with picture: PanelID, from camera: Camera, in viewport: Viewport) -> Camera? {
+        guard sheet?.position(of: picture) != nil else { return nil }
+        cancelPress()
+        let before = viewBefore
+        select(.picture(picture))
+        viewBefore = nil
+        defer { if let before { viewBefore = before } }
+        return toggleFit(from: camera, in: viewport)
+    }
+
     /// Whether the click that came last takes the view back.
     public var goesBack: Bool { wayBack != nil }
 

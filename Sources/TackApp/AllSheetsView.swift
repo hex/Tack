@@ -83,7 +83,7 @@ final class AllSheetsView: NSView {
         if document.subviews != tiles { document.subviews = tiles }
         setAccessibilityChildren(NSAccessibility.unignoredChildren(from: tiles))
         layOut()
-        if wasInView { current.reveal() }
+        if wasInView, !current.isInView { current.reveal() }
 
         drawer.read(snapshot)
         for tab in tabs { tile(of: tab.id)?.picture = drawer.picture(of: tab.id) }
@@ -327,6 +327,7 @@ private final class SheetTile: HoverButton {
             Self.ground.setFill()
             outline.fill()
             drawPicture()
+            if let number = tab.number { drawSheetNumber(number, on: pictureFrame, side: 44) }
             drawFooter(tab, contents: contents)
             let width = tab.isShown ? 2.0 : 1
             NSColor.white.withAlphaComponent(tab.isShown ? 1 : 0.12).setStroke()
