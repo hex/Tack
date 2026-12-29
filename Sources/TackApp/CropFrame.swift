@@ -164,7 +164,8 @@ final class CropFrame: FloatingView {
         guard let crop else { return }
         let kept = NSRect(drawn.viewRect(of: crop.kept))
         // As far as it is in view: close by, a picture can be many times as large as that.
-        let whole = NSRect(drawn.viewRect(of: crop.whole)).intersection(bounds), inView = kept.intersection(bounds)
+        let area = bounds.insetBy(dx: -Self.reachInStep, dy: -Self.reachInStep)
+        let whole = NSRect(drawn.viewRect(of: crop.whole)).intersection(area), inView = kept.intersection(area)
         let left = CGMutablePath()
         if !whole.isEmpty { left.addRect(whole) }
         if !inView.isEmpty { left.addRect(inView) }

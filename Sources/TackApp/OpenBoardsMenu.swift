@@ -1,8 +1,8 @@
 import AppKit
 import TackViewer
 
-/// The boards open, by project, in the menu of the Dock icon and at the end of the Window menu. The boards' windows are
-/// left out of the lists of windows AppKit and the Dock make, which know no projects.
+/// The boards open, by project, in the menu of the Dock icon, in the menu a board's name opens and at the end of the Window
+/// menu. The boards' windows are left out of the lists of windows AppKit and the Dock make, which know no projects.
 @MainActor
 final class OpenBoardsMenu: NSObject, NSMenuDelegate {
     private let boards: () -> [ProjectBoard]
@@ -16,8 +16,8 @@ final class OpenBoardsMenu: NSObject, NSMenuDelegate {
         self.window = window
     }
 
-    /// The menu of the Dock icon; nil with no board open.
-    func dockMenu() -> NSMenu? {
+    /// A menu of them alone, for the Dock icon or a board's name; nil with no board open.
+    func makeMenu() -> NSMenu? {
         let items = items()
         guard !items.isEmpty else { return nil }
         let menu = NSMenu()

@@ -79,6 +79,7 @@ switch to change that later. A Tack you build yourself with `scripts/build-app` 
 - Ten [commands](docs/REFERENCE.md#commands) for agents and scripts, each with `--help`.
 - Named [sheets](docs/REFERENCE.md#sheets) on one board, as [tabs](docs/REFERENCE.md#tabs) or
   [all at once](docs/REFERENCE.md#all-sheets). Cmd-1 to Cmd-8 go to the first eight.
+- The board's [name](docs/REFERENCE.md#the-boards-name) in its window. Click it for a list of the open boards by project.
 - [Arrows, lines, boxes, circles, pen strokes](docs/REFERENCE.md#drawing-by-hand) and [notes](docs/REFERENCE.md#notes), drawn in the
   window or with [`tack mark`](docs/REFERENCE.md#mark).
 - [Comments](docs/REFERENCE.md#comments-on-pictures) on a picture or on [one pixel](docs/REFERENCE.md#pins) of it, which an

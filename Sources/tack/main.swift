@@ -59,8 +59,13 @@ private func run(_ command: Command) throws(TackError) -> any Encodable {
             let domain = try bundleID(ofAppAt: app)
             if let panel { try found.defaults.ask(for: panel, in: domain) } else { try found.defaults.ask(for: found.sheet.id, in: domain) }
         }
+        // The window looks there for its project too. The board opens all the same when the defaults cannot be found or written.
+        let project = (try? bundleID(ofAppAt: app)).flatMap {
+            BoardProject.give(toBoardAt: boardURL, from: .currentDirectory(), home: .homeDirectory, in: $0)
+        }
         try openInBackground(board, with: app)
-        return OpenOutput(board: board, app: app, sheet: (found?.sheet).map(SheetOutput.init), panel: panel?.rawValue)
+        return OpenOutput(
+            board: board, app: app, sheet: (found?.sheet).map(SheetOutput.init), panel: panel?.rawValue, project: project?.name)
     case .export(let boardURL, let sheet, let selection, let drawingMarks, let outputURL):
         let target = try sheetTarget(sheet)
         let folder = try BoardFolder.open(at: boardURL)
@@ -154,6 +159,8 @@ private struct OpenOutput: Encodable {
     let sheet: SheetOutput?
     /// The panel to fill the window with; no such key when the command line chose none.
     let panel: String?
+    /// The project of the folder the command ran in, for a board that lies in none; no such key when the board got none.
+    let project: String?
 }
 
 private struct ExportOutput: Encodable {

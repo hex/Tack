@@ -4,7 +4,8 @@ import TackViewer
 
 /// One board's window: the canvas, and a problem card over its bottom edge while board.json cannot
 /// be shown as it is, a mark cannot be drawn or an image will not load. The canvas fills the whole window: the title bar
-/// draws nothing, and the title row lies over the canvas in its place. The board's sheets are tabs in that row, cells in
+/// draws nothing, and the title row lies over the canvas in its place. A saved board's name is in that row, and lists the
+/// boards open. The board's sheets are tabs in that row, cells in
 /// a sidebar or cells in a row that a button at the bottom edge opens, as the app's settings have it, and the canvas shows
 /// one of them. The title is still
 /// set, for the Window menu, Mission Control and accessibility. The board follows its folder live;
@@ -30,7 +31,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     var messages: MessageView { capsule }
     private let id: WindowID
     private let coordinator: AppCoordinator
-    private let isTemporary: Bool
+    let isTemporary: Bool
     private let content = BoardDropView()
     /// Save… in a temporary board's title row.
     private lazy var saveButton = ActionButton(title: "Save…") { [coordinator, id] in coordinator.save(id) }
@@ -90,7 +91,7 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
     /// open, where the window is high enough.
     private var noticesEnd: NSLayoutConstraint?
     private var noticesRest: NSLayoutConstraint?
-    private let boardPath: String
+    let boardPath: String
     private var status: BoardStatus
     private var pictureTimer: Timer?
     /// Where the sheet shown is remembered, and the one a request is to show; in bench mode it has neither.
@@ -1415,9 +1416,10 @@ final class BoardWindowController: NSObject, NSWindowDelegate {
             installProblemBar()
         }
         if BenchSession.shared == nil {
-            titleRow = TitleRow(
-                with: isTemporary ? TemporaryPill(save: saveButton, id: id, coordinator: coordinator) : nil, over: canvas, in: content,
-                of: window)
+            let sign: TitleRow.Sign = isTemporary
+                ? .temporary(TemporaryPill(save: saveButton, id: id, coordinator: coordinator))
+                : .name(BoardNameButton(ofBoardAt: boardPath) { [coordinator] in coordinator.openBoards.makeMenu() })
+            titleRow = TitleRow(with: sign, over: canvas, in: content, of: window)
             window.minSize.width = Self.narrowest
             canvas.hasTitleRow = true
             followSettings()

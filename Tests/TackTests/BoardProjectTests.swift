@@ -1,4 +1,5 @@
 import Foundation
+import TackCore
 @testable import TackViewer
 import Testing
 
@@ -52,6 +53,19 @@ func nearestBoardRepository() throws {
     #expect(BoardProject(board: board, home: projects.home)?.name == "Art")
 }
 
+@Test("The folder a command runs in can be the project itself, the same one as that of a board in it; the home never is")
+func workingFolderIsItsOwnProject() throws {
+    let projects = try Projects()
+    try projects.file("Studio/.cs/README.md")
+    let studio = try projects.directory("Studio")
+    let project = try #require(BoardProject(folder: studio, home: projects.home))
+    #expect(project.name == "Studio")
+    #expect(BoardProject(folder: try projects.directory("Studio/Art"), home: projects.home) == project)
+    #expect(BoardProject(board: try projects.directory("Studio/A.tack"), home: projects.home) == project)
+    try projects.file(".git")
+    #expect(BoardProject(folder: projects.home, home: projects.home) == nil)
+}
+
 @Test("The home and its ancestors never supply a project, even with both markers")
 func boardProjectHomeBoundary() throws {
     let projects = try Projects()
@@ -64,6 +78,73 @@ func boardProjectHomeBoundary() throws {
     #expect(BoardProject(board: sibling, home: projects.home) == nil)
     try projects.file("Pictures/.git")
     #expect(BoardProject(board: board, home: projects.home)?.name == "Pictures")
+}
+
+/// Boards outside any project, and a defaults file for the projects given to them.
+private struct GivenProjects {
+    let projects: Projects
+    let board: URL
+    let domain: String
+    let defaults: UserDefaults
+
+    init() throws {
+        projects = try Projects()
+        try projects.file("Work/Studio/.git")
+        board = try projects.directory("Loose/A.tack")
+        domain = projects.folder.path("defaults")
+        defaults = try #require(UserDefaults(suiteName: domain))
+    }
+
+    /// The name of the project given to the board as `tack open` runs in the folder `path` of the home; nil when none is.
+    func give(from path: String) throws -> String? {
+        BoardProject.give(toBoardAt: board, from: try projects.directory(path), home: projects.home, in: domain)?.name
+    }
+
+    /// The name of the project the app has for the board.
+    var name: String? { BoardProject(board: board, home: projects.home, keptIn: defaults)?.name }
+}
+
+@Test("A board outside any project gets the project of the working folder and keeps it when asked for from a folder with none; its own project wins")
+func projectOfTheWorkingFolder() throws {
+    let given = try GivenProjects()
+    #expect(given.name == nil)
+    #expect(try given.give(from: "Work/Studio/Art") == "Studio")
+    #expect(given.name == "Studio")
+    #expect(try given.give(from: "Loose") == nil)
+    #expect(given.name == "Studio")
+    try given.projects.file("Other/.cs/README.md")
+    #expect(try given.give(from: "Other") == "Other")
+    #expect(given.name == "Other")
+
+    var info = stat()
+    try #require(stat(given.board.path(percentEncoded: false), &info) == 0)
+    let entry = ["project": given.projects.home.path(percentEncoded: false) + "Other", "device": "\(info.st_dev)", "inode": "\(info.st_ino)"]
+    let board = given.projects.home.path(percentEncoded: false) + "Loose/A.tack"
+    #expect(given.defaults.persistentDomain(forName: given.domain) as? [String: [String: String]] == ["Project \(board)": entry])
+    try given.projects.file("Loose/.git")
+    #expect(given.name == "Loose")
+    #expect(try given.give(from: "Work/Studio") == nil)
+    #expect(given.defaults.persistentDomain(forName: given.domain) as? [String: [String: String]] == ["Project \(board)": entry])
+}
+
+@Test("Another board at the path does not answer to the project given to the one before")
+func givenProjectIsOfOneBoard() throws {
+    let given = try GivenProjects()
+    #expect(try given.give(from: "Work/Studio") == "Studio")
+    #expect(given.name == "Studio")
+    try FileManager.default.moveItem(at: given.board, to: given.projects.home.appending(path: "Loose/Aside.tack"))
+    _ = try given.projects.directory("Loose/A.tack")
+    #expect(given.name == nil)
+}
+
+@Test("A given project whose folder is no project any more names none, not the project around that folder either")
+func givenProjectIsLookedUpAgain() throws {
+    let given = try GivenProjects()
+    #expect(try given.give(from: "Work/Studio") == "Studio")
+    try given.projects.file("Work/.git")
+    #expect(given.name == "Studio")
+    try FileManager.default.removeItem(at: given.projects.home.appending(path: "Work/Studio/.git"))
+    #expect(given.name == nil)
 }
 
 @Test("A project's name alone fixes the dot's sRGB bytes")

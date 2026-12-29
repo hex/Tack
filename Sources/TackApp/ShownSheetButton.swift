@@ -50,16 +50,12 @@ final class ShownSheetButton: HoverButton {
 
     private func describe() {
         let name = summary?.name.rawValue ?? ""
-        toolTip = width(of: name, Self.nameFont) > nameRoom ? name : nil
+        toolTip = textWidth(of: name, Self.nameFont) > nameRoom ? name : nil
         // Assistive technology is shown a button's cell, not its view.
         cell?.setAccessibilityLabel(
             "\(name), \(place)" + (summary?.othersHaveChanges == true ? ", another sheet has changes" : ""))
         cell?.setAccessibilityExpanded(isOpen)
         needsDisplay = true
-    }
-
-    private func width(of text: String, _ font: NSFont) -> Double {
-        NSAttributedString(string: text, attributes: [.font: font]).size().width.rounded(.up)
     }
 
     override func setFrameSize(_ size: NSSize) {
@@ -88,7 +84,7 @@ final class ShownSheetButton: HoverButton {
         let start = pictureFrame.maxX + Self.gap
         return NSRect(x: start, y: bounds.minY, width: max(0, arrowFrame.minX - Self.gap - start), height: bounds.height)
     }
-    private var nameRoom: Double { max(0, words.width - Self.gap - width(of: place, Self.placeFont)) }
+    private var nameRoom: Double { max(0, words.width - Self.gap - textWidth(of: place, Self.placeFont)) }
 
     override var wantsUpdateLayer: Bool { false }
 
@@ -97,34 +93,18 @@ final class ShownSheetButton: HoverButton {
         NSColor.white.withAlphaComponent(0.08).setFill()
         shape.fill()
         drawSheetPicture(picture, in: pictureFrame, radius: 4, line: (1, 0.4))
-        let nameWidth = min(width(of: summary.name.rawValue, Self.nameFont), nameRoom)
-        drawText(summary.name.rawValue, Self.nameFont, .white, from: words.minX, width: nameWidth)
-        drawText(place, Self.placeFont, Self.placeColor, from: words.minX + nameWidth + Self.gap, width: words.width)
-        drawArrow()
+        let nameWidth = min(textWidth(of: summary.name.rawValue, Self.nameFont), nameRoom)
+        let placeStart = words.minX + nameWidth + Self.gap
+        drawText(
+            summary.name.rawValue, Self.nameFont, .white,
+            in: NSRect(x: words.minX, y: words.minY, width: nameWidth, height: words.height))
+        drawText(
+            place, Self.placeFont, Self.placeColor, in: NSRect(x: placeStart, y: words.minY, width: words.width, height: words.height))
+        drawArrow(isOpen ? "chevron.down" : "chevron.up", Self.placeColor, in: arrowFrame)
         if summary.othersHaveChanges {
             NSColor.systemBlue.setFill()
             NSBezierPath(ovalIn: dotFrame).fill()
         }
-    }
-
-    private func drawText(_ text: String, _ font: NSFont, _ color: NSColor, from x: Double, width: Double) {
-        let paragraph = NSMutableParagraphStyle()
-        // The number at a name's end stays when a long name is cut.
-        paragraph.lineBreakMode = .byTruncatingMiddle
-        let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
-        let height = line.size().height
-        line.draw(with: NSRect(x: x, y: bounds.midY - height / 2, width: width, height: height), options: .usesLineFragmentOrigin)
-    }
-
-    private func drawArrow() {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [Self.placeColor]))
-        guard let arrow = PanelArt.symbol(isOpen ? "chevron.down" : "chevron.up").withSymbolConfiguration(configuration) else {
-            preconditionFailure("a chevron takes a size and a colour")
-        }
-        arrow.draw(in: NSRect(
-            x: arrowFrame.midX - arrow.size.width / 2, y: arrowFrame.midY - arrow.size.height / 2, width: arrow.size.width,
-            height: arrow.size.height))
     }
 
     private var shape: NSBezierPath {
@@ -141,9 +121,8 @@ final class ShownSheetButton: HoverButton {
 
     /// Space and Return press it.
     override func keyDown(with event: NSEvent) {
-        guard event.isPlainKey else { return super.keyDown(with: event) }
-        switch (event.specialKey, event.charactersIgnoringModifiers) {
-        case (.carriageReturn, _), (.enter, _), (_, " "): performClick(nil)
+        switch BoardKey(event) {
+        case .return, .space: performClick(nil)
         default: super.keyDown(with: event)
         }
     }

@@ -318,8 +318,7 @@ final class BoardOverlay: FloatingView {
     }
 
     private func putMark(on drawn: DrawnBoard) {
-        let around = cropFrame.isHidden ? selected + [markBox].compactMap { $0 } : []
-        outline.path = path(around: around, on: drawn, outset: Self.lineWidth / 2)
+        outline.path = outline(around: selected, on: drawn)
         handles.strokeColor = NSColor.controlAccentColor.inDarkWindow
         let path = CGMutablePath()
         for handle in shownHandles(on: drawn) {
@@ -345,8 +344,20 @@ final class BoardOverlay: FloatingView {
     func follow(_ drawn: DrawnBoard) {
         self.drawn = drawn
         putWhatShows(on: drawn)
+        keepInStep(with: canvas)
         hasMoved = true
         if resting == nil { waitForRest() }
+    }
+
+    /// Has the line around what is selected lie around each of `outlines` until its time, while the pictures are there on the screen.
+    func wait(at outlines: [(end: MediaTime, frames: [SceneRect])]) {
+        guard let drawn else { return }
+        outline.show(outlines.map { ($0.end, outline(around: $0.frames, on: drawn)) })
+    }
+
+    /// The line around `frames` and the box of the mark selected; none while a crop is chosen, which has its own.
+    private func outline(around frames: [SceneRect], on drawn: DrawnBoard) -> CGPath? {
+        path(around: cropFrame.isHidden ? frames + [markBox].compactMap { $0 } : [], on: drawn, outset: Self.lineWidth / 2)
     }
 
     /// Follows `drawn`, on which the pictures shown before lie elsewhere for now, those selected at `outlines`.

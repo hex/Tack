@@ -166,7 +166,9 @@ final class NoteController {
     /// A frame of the board was drawn, and both go with it.
     func follow(_ frame: DrawnBoard) {
         drawn = frame
-        if draft != nil { lie() }
+        guard draft != nil else { return }
+        lie()
+        editor?.keepInStep(with: canvas)
     }
 
     /// The window has more or less room for them.

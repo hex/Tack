@@ -31,8 +31,20 @@ final class SheetTabButton: SheetButton {
     private var leading: Double {
         showsPicture ? Self.pictureInset + SheetPreview.size.width + Self.pictureGap : Self.padding
     }
-    private var height: Double { showsPicture ? SheetPreview.size.height + 2 * Self.pictureInset : 26 }
-    private var cornerRadius: Double { showsPicture ? 9 : 7 }
+    /// How high a tab is, and how round, with a picture before its name or with the name alone.
+    struct Form {
+        let height: Double
+        let cornerRadius: Double
+
+        @MainActor
+        init(withPicture: Bool) {
+            height = withPicture ? SheetPreview.size.height + 2 * pictureInset : 26
+            cornerRadius = withPicture ? 9 : 7
+        }
+    }
+
+    private var form: Form { Form(withPicture: showsPicture) }
+    private var cornerRadius: Double { form.cornerRadius }
     override var fillShape: ButtonShape { ButtonShape(frame: bounds, radius: cornerRadius) }
 
     init(_ tab: SheetTab, onMove: @escaping (SheetID, Int) -> Void, onEdit: @escaping (SheetID) -> Void) {
@@ -48,7 +60,7 @@ final class SheetTabButton: SheetButton {
 
     override var intrinsicContentSize: NSSize {
         let name = typed.map { max(width(of: $0), Self.narrowestTyped) } ?? width(of: tab.name.rawValue)
-        return NSSize(width: leading + min(name, widestName) + Self.padding, height: height)
+        return NSSize(width: leading + min(name, widestName) + Self.padding, height: form.height)
     }
 
     private var pictureFrame: NSRect {

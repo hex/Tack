@@ -98,6 +98,8 @@ final class CanvasView: NSView {
     var onDraw: ((DrawnBoard) -> Void)?
     /// Has the mouse and the keys select and draw on the board; nil in bench mode, where they do not.
     weak var selecting: SelectionController?
+    /// What lies over the board keeps in step with it by these.
+    private(set) var coming = ComingFrames()
     /// The sheet it shows, and the board that is of; nil before the first.
     private var shown: (sheet: BoardSheet, board: BoardSnapshot)?
     /// The marks of it that are not painted.
@@ -1031,6 +1033,7 @@ extension CanvasView: @preconcurrency CAMetalDisplayLinkDelegate {
                 sequence: number, folder: shown.board.folderID, sheet: shown.sheet.id, marks: markPlan.displayed?.revision,
                 generation: markPlan.displayed?.number, clips: markDraws.map(\.scissor), board: board)
             drawnFrame = number
+            coming.add(board, of: shown.sheet.id, at: presented, now: MediaTime(seconds: callback))
             update.drawable.addPresentedHandler { [weak self] _ in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { self?.present(frame) }
@@ -1058,7 +1061,12 @@ extension CanvasView: @preconcurrency CAMetalDisplayLinkDelegate {
         }
         onPresent?(drawn, commanded)
         commanded = false
-        if cover == nil { onDraw?(board) }
+        if cover == nil {
+            // All that goes with the board does so at one refresh: where it lies and how long it waits there for this frame.
+            CATransaction.begin()
+            onDraw?(board)
+            CATransaction.commit()
+        }
         // A level waiting for released textures' bytes asks again each frame until the GPU gives them back.
         if !frameRequested && !gliding && !fades.isRunning(at: presented) && !textures.hasPendingUploads
             && !textures.waitsForRoom && !marks.hasPendingUploads {

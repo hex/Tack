@@ -1,42 +1,7 @@
-import Darwin
 import Foundation
 import TackCore
 
-/// The folder a saved board belongs to. Two folders of the same name are separate projects.
-public struct BoardProject: Hashable, Sendable {
-    fileprivate let folder: URL
-
-    public var name: String { folder.lastPathComponent }
-
-    /// Looks up a board off the main thread as it opens. The outermost session takes precedence
-    /// over the nearest repository. The home folder and its ancestors count as neither.
-    public init?(board: URL, home: URL) {
-        func resolved(_ url: URL) -> URL? {
-            guard let path = realpath(url.filePath, nil) else { return nil }
-            defer { free(path) }
-            return URL(filePath: String(cString: path), directoryHint: .isDirectory)
-        }
-        guard let boardFolder = resolved(board) else { return nil }
-        let homePath = (resolved(home) ?? home).filePath
-        var candidate = boardFolder.deletingLastPathComponent()
-        var session: URL?
-        var repository: URL?
-        while candidate.filePath != "/" {
-            let path = candidate.filePath
-            if homePath.utf8.elementsEqual(path.utf8) || homePath.utf8.starts(with: (path + "/").utf8) { break }
-            var info = stat()
-            if stat(path + "/.cs/README.md", &info) == 0, info.st_mode & S_IFMT == S_IFREG {
-                session = candidate
-            } else if session == nil, repository == nil, stat(path + "/.git", &info) == 0,
-                      info.st_mode & S_IFMT == S_IFDIR || info.st_mode & S_IFMT == S_IFREG {
-                repository = candidate
-            }
-            candidate.deleteLastPathComponent()
-        }
-        guard let project = session ?? repository else { return nil }
-        folder = project
-    }
-
+extension BoardProject {
     /// Include enough of the parent path to tell apart projects whose parents also share a name.
     fileprivate func heading(among projects: [BoardProject]) -> String {
         guard projects.count > 1 else { return name }

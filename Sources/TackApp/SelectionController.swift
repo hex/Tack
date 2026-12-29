@@ -212,6 +212,7 @@ final class SelectionController {
         } else {
             overlay.follow(frame)
         }
+        overlay.wait(at: canvas.coming.layouts.filter { selection.isLaidOut(by: $0.layout) }.map { ($0.end, selection.outlines(in: $0.layout)) })
         if isFirst { showMark() }
         placeField(on: frame)
         strokes.follow(frame)

@@ -627,6 +627,9 @@ extension Usage {
             opens on the one it showed last, and a temporary board on its
             first sheet.
             In bench mode it shows the first sheet all the same.
+            Tack names the project a board lies in, a session or a
+            repository. A board in none gets that of the folder you run this
+            in, and the output then names it as "project".
 
             tack open review.tack
             tack open review.tack --sheet 'Step 2'

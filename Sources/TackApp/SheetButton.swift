@@ -87,9 +87,7 @@ class SheetButton: HoverButton {
     }
 
     /// How wide `name` is on the button of the sheet shown.
-    func width(of name: String) -> Double {
-        NSAttributedString(string: name, attributes: [.font: nameFont]).size().width.rounded(.up)
-    }
+    func width(of name: String) -> Double { textWidth(of: name, nameFont) }
 
     /// Whether the whole of it shows among the others scrolled, or as much as there is room for.
     var isInView: Bool {
@@ -123,17 +121,8 @@ class SheetButton: HoverButton {
 
     /// Draws the name, from the left edge of `room` or in the middle of it, and halfway down it.
     func drawName(in room: NSRect, _ alignment: NSTextAlignment) {
-        let paragraph = NSMutableParagraphStyle()
-        // The number at a name's end stays when a long name is cut.
-        paragraph.lineBreakMode = .byTruncatingMiddle
-        paragraph.alignment = alignment
-        let name = NSAttributedString(string: tab.name.rawValue, attributes: [
-            .font: tab.isShown ? nameFont : otherNameFont, .paragraphStyle: paragraph,
-            .foregroundColor: tab.isShown ? NSColor.white : TitleRow.quietColor,
-        ])
-        let height = name.size().height
-        name.draw(
-            with: NSRect(x: room.minX, y: room.midY - height / 2, width: room.width, height: height), options: .usesLineFragmentOrigin)
+        drawText(
+            tab.name.rawValue, tab.isShown ? nameFont : otherNameFont, tab.isShown ? .white : TitleRow.quietColor, in: room, alignment)
     }
 
     /// Draws a line along the inside of `frame` that says a name is typed there.
@@ -176,6 +165,37 @@ class SheetButton: HoverButton {
         default: super.keyDown(with: event)
         }
     }
+}
+
+/// How wide `text` is in `font`.
+func textWidth(of text: String, _ font: NSFont) -> Double {
+    NSAttributedString(string: text, attributes: [.font: font]).size().width.rounded(.up)
+}
+
+/// Draws `text` in one line halfway down `room`, cut in the middle where that is too narrow for it.
+@MainActor
+func drawText(_ text: String, _ font: NSFont, _ color: NSColor, in room: NSRect, _ alignment: NSTextAlignment = .natural) {
+    let paragraph = NSMutableParagraphStyle()
+    // The number at a name's end stays when a long name is cut.
+    paragraph.lineBreakMode = .byTruncatingMiddle
+    paragraph.alignment = alignment
+    let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
+    let height = line.size().height
+    line.draw(
+        with: NSRect(x: room.minX, y: room.midY - height / 2, width: room.width, height: height), options: .usesLineFragmentOrigin)
+}
+
+/// Draws the small arrow `symbol` in the middle of `frame`.
+@MainActor
+func drawArrow(_ symbol: String, _ color: NSColor, in frame: NSRect) {
+    let configuration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+    guard let arrow = PanelArt.symbol(symbol).withSymbolConfiguration(configuration) else {
+        preconditionFailure("a chevron takes a size and a colour")
+    }
+    arrow.draw(in: NSRect(
+        x: frame.midX - arrow.size.width / 2, y: frame.midY - arrow.size.height / 2, width: arrow.size.width,
+        height: arrow.size.height))
 }
 
 /// Draws `picture`, that of a sheet, in `frame` at `opacity`, with a line around it; an empty one when there is none.

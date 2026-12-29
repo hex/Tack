@@ -93,6 +93,7 @@ final class AimView: NSView {
         self.drawn = drawn
         aim?.follow(drawn)
         place()
+        keepInStep(with: canvas)
     }
 
     /// Gives up the press under way. The person points on.
@@ -113,13 +114,14 @@ final class AimView: NSView {
         }
         guard task != nil else { return }
         let image = NSRect(drawn.viewRect(of: placement.imageFrame))
-        let (left, right) = (min(max(image.minX, 0), bounds.width), min(max(image.maxX, 0), bounds.width))
-        let (top, bottom) = (min(max(image.minY, 0), bounds.height), min(max(image.maxY, 0), bounds.height))
+        let area = bounds.insetBy(dx: -Self.reachInStep, dy: -Self.reachInStep)
+        let (left, right) = (min(max(image.minX, area.minX), area.maxX), min(max(image.maxX, area.minX), area.maxX))
+        let (top, bottom) = (min(max(image.minY, area.minY), area.maxY), min(max(image.maxY, area.minY), area.maxY))
         let frames = [
-            NSRect(x: 0, y: 0, width: bounds.width, height: top),
-            NSRect(x: 0, y: bottom, width: bounds.width, height: bounds.height - bottom),
-            NSRect(x: 0, y: top, width: left, height: bottom - top),
-            NSRect(x: right, y: top, width: bounds.width - right, height: bottom - top),
+            NSRect(x: area.minX, y: area.minY, width: area.width, height: top - area.minY),
+            NSRect(x: area.minX, y: bottom, width: area.width, height: area.maxY - bottom),
+            NSRect(x: area.minX, y: top, width: left - area.minX, height: bottom - top),
+            NSRect(x: right, y: top, width: area.maxX - right, height: bottom - top),
         ]
         CATransaction.begin()
         CATransaction.setDisableActions(true)

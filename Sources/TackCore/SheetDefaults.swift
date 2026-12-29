@@ -1,36 +1,28 @@
-import Darwin
 import Foundation
 
 /// The entries of the app's defaults that say which sheet of a board its window shows: the one it showed last, a sheet's
 /// id, which the app writes, and the sheet or the picture `tack open` asked for, a `SheetRequest`, which the command writes
 /// and the app takes out once it showed it. The app and whatever else reads or writes them go through here.
 public struct SheetDefaults: Sendable {
-    /// The board's folder, whose real path the keys hold: both come from one look at the folder, held open.
-    public let folder: FileID
-    private let board: String
-    private let realPath: String
+    private let location: BoardLocation
 
-    public var shownKey: String { "Shown Sheet \(realPath)" }
-    public var askedKey: String { "Asked Sheet \(realPath)" }
+    /// The board's folder, whose real path the keys hold.
+    public var folder: FileID { location.folder }
+    public var shownKey: String { "Shown Sheet \(location.realPath)" }
+    public var askedKey: String { "Asked Sheet \(location.realPath)" }
 
-    /// The entries of the board at `url`: the same ones for every path that leads to the board, through links or the data
-    /// volume's own path, in any case of its letters, with or without a slash at its end. Nil when no folder at `url`
-    /// can be opened for searching.
+    /// The entries of the board at `url`: the same ones for every path that leads to the board. Nil when no folder at `url` can
+    /// be opened for searching.
     public init?(ofBoardAt url: URL) {
-        let descriptor = open(url.filePath, O_SEARCH | O_CLOEXEC)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        self.init(of: descriptor, at: url.filePath)
+        guard let location = BoardLocation(ofBoardAt: url) else { return nil }
+        self.location = location
     }
 
     /// The entries of the board whose folder `descriptor` is open on, found at the path `board`. Nil when the folder is at no
     /// path by now.
     init?(of descriptor: Int32, at board: String) {
-        guard let folder = try? FileID(of: descriptor, path: board), let path = try? TackCore.realPath(of: descriptor, path: board)
-        else { return nil }
-        self.board = board
-        self.folder = folder
-        realPath = path
+        guard let location = BoardLocation(of: descriptor, at: board) else { return nil }
+        self.location = location
     }
 
     /// Asks for `sheet` in the defaults `domain`, for the app they belong to, running or not, to show when it is next
@@ -47,12 +39,8 @@ public struct SheetDefaults: Sendable {
     }
 
     private func ask(for wanted: SheetRequest.Wanted, in domain: String) throws(TackError) {
-        try folder.confirmBoard(at: board)
-        let defaults = domain as CFString
-        CFPreferencesSetValue(
-            askedKey as CFString, SheetRequest(wanted: wanted, folder: folder).entry as CFDictionary, defaults,
-            kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        guard CFPreferencesSynchronize(defaults, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else {
+        try folder.confirmBoard(at: location.path)
+        guard writeEntry(SheetRequest(wanted: wanted, folder: folder).entry, forKey: askedKey, in: domain) else {
             throw .sheetNotRemembered(domain: domain)
         }
     }
@@ -106,7 +94,7 @@ public struct SheetRequest: Equatable, Sendable {
         case .sheet(let sheet): ("sheet", sheet.rawValue)
         case .picture(let picture): ("picture", picture.rawValue)
         }
-        return [key: id, "device": String(folder.device), "inode": String(folder.inode)]
+        return folder.entry.merging([key: id]) { $1 }
     }
 
     /// Nil when `entry` is not one that `SheetRequest.entry` makes.
@@ -114,8 +102,8 @@ public struct SheetRequest: Equatable, Sendable {
         guard let entry = entry as? [String: String], entry.count == 3,
               let wanted = entry["sheet"].flatMap(SheetID.init(rawValue:)).map(Wanted.sheet)
                   ?? entry["picture"].flatMap(PanelID.init(rawValue:)).map(Wanted.picture),
-              let device = entry["device"].flatMap({ dev_t($0) }), let inode = entry["inode"].flatMap({ ino_t($0) })
+              let folder = FileID(entry: entry)
         else { return nil }
-        self.init(wanted: wanted, folder: FileID(device: device, inode: inode))
+        self.init(wanted: wanted, folder: folder)
     }
 }

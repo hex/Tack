@@ -900,6 +900,12 @@ starting, can come forward: macOS makes it the front app when it has a window ov
 The app is the `.app` folder whose `Contents/Helpers` folder holds the command, after resolving
 links to the command; `tack` does not ask Launch Services to find it by name, and looks nowhere else.
 
+A board that lies in no [project](#the-dock) gets the project of the folder you run `open` in, when that has one. The
+output then has a `project` key with the project's name. A board that lies in a project keeps that one, and the output has
+no such key. The command writes the project it gives into the app's defaults (see [Window position](#window-position))
+before it opens the board. When it cannot, the board opens all the same, and the output has no `project` key. A
+[temporary board](#temporary-boards) shows no project in the app, even when the output names one.
+
 ```sh
 tack open review.tack --sheet "Step 2"
 ```
@@ -1101,9 +1107,9 @@ Besides these, a system call that fails gives `io`; the message names the operat
 ## The app
 
 Tack.app shows each board in its own window. A dark row along the window's top edge takes the place of the
-title bar: it has the close, minimise and zoom buttons, and beside them the board's sheets as
-[tabs](#tabs), unless the [settings](#settings) have those on the left or at the bottom. The board fills the
-window behind it. Drag a free part of the row to move the window. Double-click
+title bar: it has the close, minimise and zoom buttons, beside them the [name](#the-boards-name) of a saved board,
+and then the board's sheets as [tabs](#tabs), unless the [settings](#settings) have those on the left or at the bottom.
+The board fills the window behind it. Drag a free part of the row to move the window. Double-click
 there to do what macOS is set to do on a title bar. For Fill and Zoom the window fills the screen's visible area,
 and a second double-click takes it back. In full screen the row stays, and the window buttons come and go with
 the menu bar. A board's window is at least 360 pt wide. The window's title, which the Window menu and
@@ -1230,18 +1236,33 @@ its momentum during a glide moves the glide's end with it, and the tiles of that
 painted. A pan with no glide under way, and a pinch, which stops a glide, paint only what the
 moving view asks for.
 
+### The board's name
+
+The name of a saved board is beside the window buttons, wherever its tabs are and in full screen too. It is the name of the
+board's folder without `.tack`. Hold the pointer over it to see the whole path of the board.
+
+Click the name to open a menu of the open boards by project, the same one as [in the Dock](#the-dock). Choose a board
+to bring its window to the front. With keyboard navigation on in System Settings, Tab reaches the name, and Space or
+Return opens the menu.
+
+With its arrow the name is at most 280 pt wide, and a longer one is cut in the middle. In a narrow window it is cut
+further, to leave the tabs 112 pt. A temporary board has no name in the row.
+
+For VoiceOver it is a menu button named "Board", with the board's name as its value.
+
 ### Tabs
 
 A board's sheets are tabs, one for each sheet in the board's order. They are in the row along the
-window's top edge, beside the window buttons, in a [sidebar on the left](#sheets-on-the-left),
-or in a row that a [button at the bottom](#sheets-at-the-bottom) opens, as chosen in the
+window's top edge, beside the window buttons or the [board's name](#the-boards-name), in a
+[sidebar on the left](#sheets-on-the-left), or in a row that a [button at the bottom](#sheets-at-the-bottom) opens, as chosen in the
 [settings](#settings). A board with one sheet has one tab, and a blank board has none. The window
 shows one sheet at a time. A saved board opens on the last sheet it showed if it still exists, otherwise
 on the first. A temporary board reopens on its first sheet. On either board a pending request from
 [`tack open`](#open) takes precedence.
 Click a tab to show its sheet in the same window. In the row on a temporary board they end before
 "Temporary board". Where that would leave them less than 112 pt, only its orange dot, Save… and
-the more button stay. At least 40 pt of the row are free beside the tabs, to drag the window by.
+the more button stay. On a saved board the name is cut to leave them 112 pt. At least 40 pt of the row are free beside
+the tabs, to drag the window by.
 
 In the row each tab has a small picture of its sheet before the name: the whole sheet in 46 x 28 pt, its images in
 their places, without labels and marks. A sheet with no images has an empty one. Tack reads up to 32 different
@@ -2143,7 +2164,8 @@ card or the open bottom row takes Escape first.
 
 | Input | Does |
 |---|---|
-| Tab, with keyboard navigation on in System Settings | Reaches the tab of the sheet shown, then the plus and the window's other controls; at the bottom, the button comes first, and the tab and the plus while the row is open |
+| Tab, with keyboard navigation on in System Settings | Reaches the name of a saved board, the tab of the sheet shown, then the plus and the window's other controls; at the bottom, the button comes before the tab, and the tab and the plus while the row is open |
+| Click on the board's name in the row along the top edge, or Space or Return with it focused | Opens a menu of the [open boards](#the-boards-name) |
 | Space or Return with the button of the sheet shown focused, at the bottom | Opens the row of tabs, or shuts it |
 | Escape while the row of tabs at the bottom is open | Shuts it, and leaves what is selected on the board |
 | Left, Right with a tab focused, and Up, Down on the left | Moves the focus to the tab before or after; stops at the ends |
@@ -2638,6 +2660,10 @@ inode of the board's folder, where it stays until the window shows it or you cho
 remembers none: reopened after a crash it opens on its first sheet, or on one you chose with `tack open` that it had
 not shown yet.
 
+`tack open` writes the project it gives a board under `Project <board path>`: the project's folder, with the device and
+inode of the board's folder. It stays there until `tack open` gives the board another one. Another board at the path does
+not answer to it.
+
 When another board's window has its top-left corner where a board's window would open, or a number of
 32-point steps right and down of there, the window opens one step beyond the last of them. A window that fills the
 screen does not count. Past an
@@ -2656,15 +2682,20 @@ board has no project, or no board is open, the strip goes away. A minimised boar
 of its sheet with the same strip and a dot in the project's colour. A board without a project
 keeps the picture macOS gives it.
 
-Tack looks up the project when you open a board or save a temporary one. Of the folders above
+Tack looks up the project when you open a board, one already open too, or save a temporary one. Of the folders above
 the board that hold `.cs/README.md`, the outermost gives the project its name. If none does, Tack
 uses the nearest folder with a `.git` file or folder. Your home folder and the folders above it
 never count. A temporary board has no project.
 
+A board that lies in no project, such as one an agent keeps in a temporary folder, has the project
+[`tack open`](#open) gave it: that of the folder the command was run in, where the folder itself counts too. Once that
+project's folder is no project any more, the board has none.
+
 Right-click the Tack icon to see the open boards by project. When two projects have the same name,
 look at the parent folders in parentheses after it to tell them apart. Boards without a project come last.
-Click a board's name to bring it to the front, even if you minimised it. The Window menu lists them
-the same way, with a check for the window in front and a diamond for a minimised one.
+Click a board's name to bring it to the front, even if you minimised it. The Window menu and the menu that the
+[name in a board's window](#the-boards-name) opens list them the same way, with a check for the window in front and a
+diamond for a minimised one.
 
 The number on the icon counts saved boards that changed since you last looked at them, and those
 that `tack open` showed in the background. A temporary board does not count. An agent that takes the comments

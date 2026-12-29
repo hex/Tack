@@ -89,10 +89,12 @@ final class AppCoordinator {
         frontBoards = frontBoards.filter { $0 != id } + [id]
     }
 
-    /// Looks up the project of the board at `path`, in the window `id`, off the main thread.
-    private func findProject(of id: WindowID, at path: String) {
+    /// Looks up the project of the board in the window `id` off the main thread. A temporary board has none.
+    private func findProject(of id: WindowID) {
+        guard takesRequests, let board = boards[id], !board.isTemporary else { return }
+        let path = board.boardPath
         run(on: lookups) {
-            BoardProject(board: URL(filePath: path, directoryHint: .isDirectory), home: .homeDirectory)
+            BoardProject(board: URL(filePath: path, directoryHint: .isDirectory), home: .homeDirectory, keptIn: .standard)
         } then: { app, project in
             app.boards[id]?.project = project
             if app.frontBoards.last == id { app.nameProject() }
@@ -686,6 +688,8 @@ final class AppCoordinator {
         case .watchAgain(let id, let watch):
             guard let controller = boards[id] else { preconditionFailure("board window \(id) is not open") }
             controller.watchBoard(watch)
+            // `tack open` can have given it one.
+            findProject(of: id)
         case .orderFront(let id, let key):
             if boards[id] != nil { cameToFront(id) }
             unseen?.broughtForward(id, inBackground: !key && activeWindow() != id)
@@ -738,7 +742,7 @@ final class AppCoordinator {
         }
         boards[id] = board
         cameToFront(id)
-        if takesRequests, !isTemporary { findProject(of: id, at: path) }
+        findProject(of: id)
         bringForward(board.window, key: key)
     }
 

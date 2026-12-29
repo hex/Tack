@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        coordinator.takesRequests ? coordinator.openBoards.dockMenu() : nil
+        coordinator.takesRequests ? coordinator.openBoards.makeMenu() : nil
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
